@@ -1,6 +1,6 @@
 # CC-Web
 
-浏览器端驱动本地 Claude Code / Codex CLI 会话的 Node.js 网关。文件级持久化（无 DB），detached 子进程 + JSONL tail 推回前端。
+浏览器端驱动本地 Claude Code / Codex / Antigravity(agy) CLI 会话的 Node.js 网关。文件级持久化（无 DB），detached 子进程 + JSONL tail 推回前端。
 
 - **线上**：`cc-web-jp2.service`（systemd 托管，:8002，绑定 127.0.0.1）
 - **入口**：`npm start` 启动 `server.js`
@@ -41,7 +41,7 @@ node --check public/app.js   # 前端语法检查
 
 ## 前后端契约红线（无 schema 驱动）
 
-- WebSocket 消息契约：客户端→服务端 35 个 type（含 auth）、服务端→客户端 31 个 type，与 server.js / public/app.js 双向 switch 完整对称
+- WebSocket 消息契约：客户端→服务端 37 个 type（含 auth）、服务端→客户端 32 个 type，与 server.js / public/app.js 双向 switch 完整对称
 - Session JSON 结构持久化在 `sessions/*.json`，字段默认值在 `normalizeSession()`（**新增字段必须设默认值**）
 - 附件 API：`POST /api/attachments` + `DELETE /api/attachments/:id`（HTTP 仅此 2 个非静态端点）。上传双白名单（图片 MIME / 文件扩展名 50 余种，单文件 10MB、单消息 ≤4 个混合计数），附件分 `kind: 'image' | 'file'` 两路——图片走既有注入管线，文件复制到会话 cwd（重名加序号）并在 prompt 末尾追加「已保存至 <绝对路径>」
 - 斜杠命令：`/clear` `/mode` `/model` `/cost` `/compact` `/init` `/loop` `/github` `/ssh` `/cf` `/help` 走 `handleSlashCommand`；**`/goal` 走 `handleMessage` 独立路径**（绕过分发器；Claude 透传原生命令，Codex 转换为目标创建/清除提示）
@@ -49,7 +49,7 @@ node --check public/app.js   # 前端语法检查
 
 ## 敏感目录（本地运行时状态，非源码真相源）
 
-- `config/` — 鉴权 / 通知 / 模板 / Codex profile / Dev 配置 / 封禁 IP
+- `config/` — 鉴权 / 通知 / 模板 / Codex profile / **agy 专属 API 配置（agy.json，与 claude/codex 独立，首次启动自动从模板列表复制 Carbon 初始化）** / Dev 配置 / 封禁 IP
 - `sessions/` — 会话 JSON + `*-run/` 运行时输出
 - `sessions/_attachments/` — 上传的图片与文件（原始字节 + 元数据 JSON，7 天 TTL 清理）
 - `logs/` — `process.log` 进程日志（2MB 轮转）
@@ -59,25 +59,26 @@ node --check public/app.js   # 前端语法检查
 
 | 文档 | 作用 |
 |---|---|
-| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 系统拓扑 + 核心文件职责 + **Claude vs Codex 适配层差异**（权限映射 / resume / 附件注入 / 模型 spec 拆分）+ **安全防御层**（8 层纵深防御）+ **前端渲染管线**（marked → DOMPurify → decorateCodeBlocks） |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 系统拓扑 + 核心文件职责 + **三 Agent 适配层差异**（权限映射 / resume / 附件注入 / 模型 spec 拆分 / agy Gemini 原生协议与独立配置）+ **安全防御层**（8 层纵深防御）+ **前端渲染管线**（marked → DOMPurify → decorateCodeBlocks） |
 | [docs/RUNTIME.md](./docs/RUNTIME.md) | 会话持久化（normalizeSession + 字段表 + 原子写）+ detached 进程生命周期（含 killProcess 进程组中断）+ FileTailer + 自动 compact 重试 + /goal 多轮 + /loop 定期执行 + 懒加载 + plog + **WS 重连与改密踢下线** |
-| [docs/PROTOCOL.md](./docs/PROTOCOL.md) | WebSocket 31+30 type 清单（C→S 含 auth）+ HTTP 路由（含响应头 + 前置封禁 + 客户端 IP 解析）+ 附件流程 + 原生会话导入 + 斜杠命令表 |
+| [docs/PROTOCOL.md](./docs/PROTOCOL.md) | WebSocket 37+32 type 清单（C→S 含 auth）+ HTTP 路由（含响应头 + 前置封禁 + 客户端 IP 解析）+ 附件流程 + 原生会话导入 + 斜杠命令表 |
 | [docs/CONFIG.md](./docs/CONFIG.md) | config/ 文件 schema + 环境变量 + 环境假设 + 鉴权策略（含 XFF 不信任）+ 通知 5 通道 + AI 摘要 |
 
 ## 关键代码文件索引
 
 | 文件 | 行数 | 职责 | 入口锚点（行号会随重构漂移，按函数名定位最稳） |
 |---|---|---|---|
-| `server.js` | ~4712 | 主应用 | `normalizeSession` / `FileTailer` / `handleProcessComplete` / `recoverProcesses` / WS switch / `handleSlashCommand` / `handleMessage` / `/loop` 调度（`scheduleSessionLoop` / `runSessionLoop` / `restoreSessionLoops`） |
-| `public/app.js` | ~5698 | 整个前端 | `handleServerMessage` / `flushRender` / `renderMarkdown` / `sendMessage`（含断线守卫 `isWsConnected`） / `applySessionSnapshot` |
-| `lib/agent-runtime.js` | ~608 | Claude/Codex 适配器 | `buildClaudeSpawnSpec` / `buildCodexSpawnSpec` / `processClaudeEvent` / `processCodexEvent` / `processRuntimeEvent` |
+| `server.js` | ~4939 | 主应用 | `normalizeSession` / `FileTailer` / `handleProcessComplete` / `recoverProcesses` / WS switch / `handleSlashCommand` / `handleMessage` / agy 配置（`loadAgyConfig` 首次自动初始化 / `handleSaveAgyConfig` 掩码往返合并）/ `/loop` 调度（`scheduleSessionLoop` / `runSessionLoop` / `restoreSessionLoops`） |
+| `public/app.js` | ~5909 | 整个前端 | `handleServerMessage` / `flushRender` / `renderMarkdown` / `sendMessage`（含断线守卫 `isWsConnected`） / `applySessionSnapshot` / 设置面板 agy 区块（`renderAgyConfigArea` / `openAgyTplModal` / `_onAgyConfig`） |
+| `lib/agent-runtime.js` | ~832 | Claude/Codex/Antigravity 适配器 | `buildClaudeSpawnSpec` / `buildCodexSpawnSpec` / `buildAntigravitySpawnSpec` / `resolveAgyTemplate`（agy.json 两级解析：会话绑定 → 激活模板）/ `processClaudeEvent` / `processCodexEvent` / `processAntigravityEvent` / `processRuntimeEvent` |
 | `lib/auth.js` | ~241 | 鉴权存储工厂（scrypt 哈希 + token 指纹 + 原子撤销） | `createAuthStore` / `hashPassword` / `verifyPassword` / `issueToken` / `loadTokens` / `revokeAllTokens` |
 | `lib/client-ip.js` | ~113 | 客户端 IP 解析（防 XFF 伪造，从右往左跳过可信代理） | `createClientIpResolver` / `resolveClientIP` / `isTrustedProxy` |
 | `lib/codex-rollouts.js` | ~231 | Codex 历史 JSONL 解析 | `parseCodexRolloutLines` / `getCodexRolloutFiles` / `parseCodexRolloutFile` |
-| `lib/context-usage.js` | ~190 | 上下文水位估算（Claude JSONL 尾扫求和；窗口解析唯一尺子：Claude 读 settings.json env、Codex 读 config.toml，缺省 200K/272K，不篡改模型名） | `estimateClaudeContextUsage` / `resolveClaudeContextWindow` / `resolveCodexContextWindow` / `shouldPreemptiveCompact` |
-| `scripts/regression.js` | ~1699 | 端到端隔离测试 | 顶部模块头含完整覆盖矩阵；新增 `testAuthStoreTokenMigration` / `testXssHardening` / `testWsReconnectPreservesState` / `testRobustnessHardening` / `testClientIpResolution` / `testIpBanEnforcement` / `testContextUsage`（水位估算 + 窗口解析）/ Codex /goal 兼容 + /loop 断言 |
+| `lib/context-usage.js` | ~204 | 上下文水位估算（Claude JSONL 尾扫求和；窗口解析唯一尺子：Claude 读 settings.json env、Codex 读 config.toml、agy 常量 1M，缺省 200K/272K，不篡改模型名） | `estimateClaudeContextUsage` / `resolveClaudeContextWindow` / `resolveCodexContextWindow` / `resolveAntigravityContextWindow` / `shouldPreemptiveCompact` |
+| `scripts/regression.js` | ~1872 | 端到端隔离测试 | 顶部模块头含完整覆盖矩阵；`testAuthStoreTokenMigration` / `testXssHardening` / `testWsReconnectPreservesState` / `testRobustnessHardening` / `testClientIpResolution` / `testIpBanEnforcement` / `testContextUsage` / Codex /goal 兼容 + /loop 断言 / **agy 全链路**（独立配置通道 + 掩码往返 + 无模板拒绝 + spawn 参数 + `-r` resume + 水位快照 + /compact /model 拦截 + 图片拦截 + exit-0-stderr 兜底 + /init） |
 | `scripts/mock-claude.js` | ~146 | mock Claude CLI | — |
 | `scripts/mock-codex.js` | ~111 | mock Codex CLI | — |
+| `scripts/mock-agy.js` | ~128 | mock Antigravity CLI（env 校验 / 工具轮 / 水位口径 / 出错陷阱） | — |
 
 ## 修改时的高风险区域
 

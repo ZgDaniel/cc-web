@@ -6,7 +6,7 @@
 
 ### 客户端 → 服务端
 
-`server.js` 客户端消息入口：`auth` 单独分支 + switch 共 34 个 case = **35 个 type**（按符号名 `ws.on('message')` 与 switch 定位最稳）。
+`server.js` 客户端消息入口：`auth` 单独分支 + switch 共 36 个 case = **37 个 type**（按符号名 `ws.on('message')` 与 switch 定位最稳）。
 
 | 类型 | 用途 |
 |---|---|
@@ -24,6 +24,7 @@
 | `change_password` | 改密 |
 | `get_model_config` / `save_model_config` | Claude 模型模板 |
 | `get_codex_config` / `save_codex_config` | Codex profile |
+| `get_agy_config` / `save_agy_config` | Antigravity(agy) 专属 API 配置（`config/agy.json`，与 claude/codex 独立；首次读取自动从 Claude 模板列表复制「Carbon」初始化；保存走掩码往返合并——apiKey 含 `****` 时保留磁盘原值） |
 | `fetch_models` | 拉取可用模型列表 |
 | `check_update` | 检查版本更新 |
 | `read_claude_local_config` / `read_codex_local_config` | 读本地 CLI 配置 |
@@ -39,7 +40,7 @@
 
 ### 服务端 → 客户端
 
-`public/app.js` 中 `handleServerMessage` 函数，共 **31 个 case**：
+`public/app.js` 中 `handleServerMessage` 函数，共 **32 个 case**：
 
 | 类型 | 用途 |
 |---|---|
@@ -61,7 +62,7 @@
 | `background_done` | 后台完成（推送通知触发） |
 | `notify_config` / `notify_test_result` | 通知配置回执 |
 | `password_changed` | 改密通知。成功时返回新 `token`，前端必须用新 token 替换旧 token；改密副作用：**踢掉所有其他已认证 WS 连接**（详见 [CONFIG.md](./CONFIG.md#鉴权与安全)） |
-| `model_config` / `codex_config` / `dev_config` | 配置回执 |
+| `model_config` / `codex_config` / `agy_config` / `dev_config` | 配置回执 |
 | `claude_local_config` / `codex_local_config` | 本地配置回执 |
 | `fetch_models_result` | 模型列表回执 |
 | `update_info` | 版本更新信息 |

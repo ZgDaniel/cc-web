@@ -4,7 +4,7 @@
 
 ## 一句话定位
 
-cc-web 是 Node.js 服务，通过浏览器 UI 驱动本地 Claude Code / Codex CLI 会话。文件级持久化（无 DB），Claude/Codex 以 detached 子进程运行，输出落盘后 tail 回前端。
+cc-web 是 Node.js 服务，通过浏览器 UI 驱动本地 Claude Code / Codex / Antigravity(agy) CLI 会话。文件级持久化（无 DB），三个 Agent 均以 detached 子进程运行，输出落盘后 tail 回前端。
 
 ## 系统拓扑
 
@@ -24,27 +24,30 @@ Browser (public/)
               └── logs/process.log           plog 进程日志
               │
               ├── spawn ──→ claude (detached)
-              └── spawn ──→ codex  (detached)
+              ├── spawn ──→ codex  (detached)
+              └── spawn ──→ agy    (detached)
 ```
 
 - HTTP 仅 3 个端点（附件上传、附件删除、静态文件含 SPA fallback）
-- WebSocket 承载 95% 业务逻辑，客户端→服务端 31 个 type（含 auth），服务端→客户端 30 个 type（详见 [PROTOCOL.md](./PROTOCOL.md)）
-- Claude/Codex detached 子进程，输出写入 `sessions/<id>-run/output.jsonl`，由 `FileTailer` 流式推送前端
+- WebSocket 承载 95% 业务逻辑，客户端→服务端 37 个 type（含 auth），服务端→客户端 32 个 type（详见 [PROTOCOL.md](./PROTOCOL.md)）
+- Claude/Codex/Antigravity detached 子进程，输出写入 `sessions/<id>-run/output.jsonl`，由 `FileTailer` 流式推送前端
 - 不引入框架是刻意设计：行为主要在 `server.js`，加 `lib/` 适配层与原生 JS 前端 `public/app.js`
 
 ## 核心文件清单
 
 | 文件 | 行数（近似，随重构漂移） | 职责 |
 |---|---|---|
-| `server.js` | ~4125 | 主应用：`.env` 加载、鉴权/token、IP 封禁、CSP 响应头、静态服务、附件 API、WebSocket 协议、会话持久化（原子写）、进程组 kill、进程恢复、通知、原生历史导入、远程任务引导、斜杠命令 |
-| `lib/agent-runtime.js` | ~545 | Claude/Codex 适配器：构建 spawn 命令、映射权限模式、resume 语义、附件注入、流式事件归一化 |
-| `lib/auth.js` | ~230 | 鉴权存储工厂：scrypt 密码哈希、token sha256 指纹、原子撤销（先空 tokens.json → 再写 hash → 签新 token） |
-| `lib/client-ip.js` | ~90 | 客户端 IP 解析：默认不信任 XFF，配置可信代理后用"从右往左跳过可信代理"标准算法 |
-| `lib/codex-rollouts.js` | ~242 | 解析 Codex rollout JSONL 历史，转换为 cc-web session/message 结构（含 tool_call 和 token 用量） |
-| `public/app.js` | ~5226 | 整个前端：登录态、侧栏/会话态、消息渲染（marked + DOMPurify + decorateCodeBlocks）、斜杠命令 UX、附件上传、设置面板、主题切换、WebSocket 重连/resume |
-| `scripts/regression.js` | ~1161 | 端到端隔离测试：7 项断言模块覆盖会话结构、WS 消息、进程 spawn、导入/删除、附件、改密失效、token 迁移、XSS、重连、健壮性、IP 解析、IP 封禁 |
-| `scripts/mock-claude.js` | ~88 | mock Claude CLI 二进制（测试用） |
-| `scripts/mock-codex.js` | ~109 | mock Codex CLI 二进制（测试用） |
+| `server.js` | ~4939 | 主应用：`.env` 加载、鉴权/token、IP 封禁、CSP 响应头、静态服务、附件 API、WebSocket 协议、会话持久化（原子写）、进程组 kill、进程恢复、通知、原生历史导入、远程任务引导、斜杠命令、agy 专属配置（`loadAgyConfig` 首次自动初始化 / `handleSaveAgyConfig` 掩码往返合并） |
+| `lib/agent-runtime.js` | ~832 | Claude/Codex/Antigravity 适配器：构建 spawn 命令、映射权限模式、resume 语义、附件注入、流式事件归一化、agy 模板两级解析（`resolveAgyTemplate`） |
+| `lib/auth.js` | ~241 | 鉴权存储工厂：scrypt 密码哈希、token sha256 指纹、原子撤销（先空 tokens.json → 再写 hash → 签新 token） |
+| `lib/client-ip.js` | ~113 | 客户端 IP 解析：默认不信任 XFF，配置可信代理后用"从右往左跳过可信代理"标准算法 |
+| `lib/codex-rollouts.js` | ~231 | 解析 Codex rollout JSONL 历史，转换为 cc-web session/message 结构（含 tool_call 和 token 用量） |
+| `lib/context-usage.js` | ~204 | 上下文水位估算：Claude JSONL 尾扫求和；窗口解析唯一尺子（Claude 读 settings.json env、Codex 读 config.toml、agy 常量 1M，缺省 200K/272K） |
+| `public/app.js` | ~5909 | 整个前端：登录态、侧栏/会话态、消息渲染（marked + DOMPurify + decorateCodeBlocks）、斜杠命令 UX、附件上传、设置面板（含 agy 独立配置区块）、主题切换、WebSocket 重连/resume |
+| `scripts/regression.js` | ~1872 | 端到端隔离测试：断言模块覆盖会话结构、WS 消息、进程 spawn、导入/删除、附件、改密失效、token 迁移、XSS、重连、健壮性、IP 解析、IP 封禁、上下文水位、Codex /goal 与 /loop、agy 全链路（独立配置通道 + 掩码往返 + 无模板拒绝 + spawn 参数 + `-r` resume + exit-0-stderr 兜底） |
+| `scripts/mock-claude.js` | ~146 | mock Claude CLI 二进制（测试用） |
+| `scripts/mock-codex.js` | ~111 | mock Codex CLI 二进制（测试用） |
+| `scripts/mock-agy.js` | ~128 | mock Antigravity CLI 二进制（测试用：env 校验 / 工具轮 / 水位口径 / 出错陷阱） |
 
 ## 安全防御层
 
@@ -89,25 +92,27 @@ decorateCodeBlocks(container) → DOM API 注入受信任 UI：
 
 **幂等性**：每个 `<code>` 节点用 `data-cc-decorated` 标记，流式刷新重写 innerHTML 后新节点自动 decorate，已标记节点不重复处理（保留 iframe srcdoc 状态）。
 
-## Agent 适配层差异（Claude vs Codex）
+## Agent 适配层差异（Claude / Codex / Antigravity）
 
-UI 统一支持两个 Agent，底层不对称。所有差异在 `lib/agent-runtime.js` 实现。
+UI 统一支持三个 Agent，底层不对称。所有差异在 `lib/agent-runtime.js` 实现。
 
 ### 持久化与 resume
 
-| 维度 | Claude | Codex |
-|---|---|---|
-| resume 句柄 | `claudeSessionId` | `codexThreadId` + `codexHomeDir` + `codexRuntimeKey` |
-| resume 命令 | `claude --resume <id>` | `codex exec resume <runtimeId> -` |
-| runtime id 取法 | 直接 `claudeSessionId` | `getRuntimeSessionId` 取自 profile/线程 |
+| 维度 | Claude | Codex | Antigravity(agy) |
+|---|---|---|---|
+| resume 句柄 | `claudeSessionId` | `codexThreadId` + `codexHomeDir` + `codexRuntimeKey` | `agyConversationId` |
+| resume 命令 | `claude --resume <id>` | `codex exec resume <runtimeId> -` | `agy -r <id>`（prompt 走 stdin） |
+| runtime id 取法 | 直接 `claudeSessionId` | `getRuntimeSessionId` 取自 profile/线程 | 直接 `agyConversationId` |
 
 ### 权限模式映射
 
-| cc-web 内部值 | Claude CLI 参数 | Codex CLI 参数 |
-|---|---|---|
-| `default` | `--permission-mode default` | `--full-auto` |
-| `plan` | `--permission-mode plan` | `-s read-only` |
-| `yolo`（= Claude 的 `--dangerously-skip-permissions`） | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` |
+| cc-web 内部值 | Claude CLI 参数 | Codex CLI 参数 | agy CLI 参数 |
+|---|---|---|---|
+| `default` | `--permission-mode default` | `--full-auto` | `--mode accept-edits` |
+| `plan` | `--permission-mode plan` | `-s read-only` | `--mode plan` |
+| `yolo`（= Claude 的 `--dangerously-skip-permissions`） | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
+
+agy 的 `--mode` 只有 plan / accept-edits 两档语义，cc-web `default` 映射到 `accept-edits`（`buildAntigravitySpawnSpec`）。
 
 ⚠ **Codex plan 模式 + resume 顺序陷阱**：`-s read-only` 是 `codex exec` 的选项，**不是** `exec resume` 的选项。resume 场景必须把 `-s read-only` **push 到 `resume` 子命令前**，否则 Codex CLI 报 `unexpected argument '-s'`。
 
@@ -119,6 +124,7 @@ UI 统一支持两个 Agent，底层不对称。所有差异在 `lib/agent-runti
 |---|---|
 | Claude | 有附件时切换 `--input-format stream-json`，附件元数据通过 stdin 注入 |
 | Codex | 逐个追加 `--image <path>` 命令行参数 |
+| Antigravity(agy) | v1 不支持附件，发送时拦截并提示 |
 
 ### 模型 spec 拆分
 
@@ -135,6 +141,16 @@ Claude 直接 `--model <name>`，不拆分。
 
 每个 Codex profile 创建隔离的 `CODEX_HOME` 目录，内含独立 `config.toml`（base_url / model / auth_method / API key）。环境变量级隔离，多 profile 不串扰。
 
+### Antigravity(agy)：Gemini 原生协议与独立配置
+
+- **API 模式 = Gemini 原生协议**：激活模板的 apiKey/apiBase 以 `GEMINI_API_KEY` / `GOOGLE_GEMINI_BASE_URL` 环境变量注入子进程；`modelProvider` 用 `--settings '{"modelProvider":"gemini"}'` 内联声明，不落盘、不依赖全局 `~/.gemini/antigravity-cli/settings.json`
+- **独立配置 `config/agy.json`**：结构 `{ activeTemplate, templates: [{name, apiKey, apiBase, defaultModel}] }`，0600 权限原子写，与 Claude 模板（model.json）、Codex profile 完全独立。首次访问自动从 Claude 模板列表复制名为「Carbon」的模板初始化（找不到则为空配置，界面引导填写）
+- **模板两级解析**（`resolveAgyTemplate`）：①会话建会话时绑定的 `session.agyTemplate`（改配置不影响旧会话；模板被删或字段不齐则失效）②`agy.json` 激活模板；均无 → 拒绝创建会话并提示。usable 判定 = defaultModel 匹配 `/^gemini/i` 且 apiKey、apiBase 齐全
+- **掩码往返**：API Key 界面全程掩码显示（前4+****+后4），保存时含 `****` 的值保留磁盘原值（`handleSaveAgyConfig`）
+- **上下文水位**：Gemini 口径（input 与 cache_read 并列相加），窗口常量 1M（`lib/context-usage.js`）
+- **错误判定**：agy 出错也可能 exit 0（错误只落 stderr），`handleProcessComplete` 以 result.status + AGY_ERROR stderr 文本兜底判错
+- **CLI 路径**：`AGY_PATH` 环境变量指定，默认 `~/.local/bin/agy`（`npm i -g @google-antigravity/cli` 安装）
+
 ### 修改时的影响域
 
 变更下列任一行为，必须**同时**检查 `server.js`（共享 session 代码）与 `lib/agent-runtime.js`（agent 特定 spawn 逻辑），并跑 `npm run regression`：
@@ -144,3 +160,4 @@ Claude 直接 `--model <name>`，不拆分。
 - `/compact`
 - resume 行为
 - 附件注入
+- agy 模板解析 / `config/agy.json` 结构

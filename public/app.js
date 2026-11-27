@@ -55,6 +55,7 @@
   const AGENT_LABELS = {
     claude: 'Claude',
     codex: 'Codex',
+    agy: 'Antigravity',
   };
 
   const DEFAULT_AGENT = 'claude';
@@ -1233,6 +1234,8 @@
       });
     }
     if (importSessionBtn) {
+      // agy v1 无本地会话导入（Antigravity CLI 会话存储不在本机可直接读取的格式）
+      importSessionBtn.hidden = currentAgent === 'agy';
       importSessionBtn.textContent = currentAgent === 'codex' ? '导入本地 Codex 会话' : '导入本地 Claude 会话';
     }
   }
@@ -2089,6 +2092,10 @@
         if (typeof _onCodexConfig === 'function') _onCodexConfig(msg.config);
         break;
 
+      case 'agy_config':
+        if (typeof _onAgyConfig === 'function') _onAgyConfig(msg.config);
+        break;
+
       case 'claude_local_config':
         if (typeof _onClaudeLocalConfig === 'function') _onClaudeLocalConfig(msg);
         break;
@@ -2295,6 +2302,9 @@
       avatar.textContent = 'U';
     } else if (currentAgent === 'codex') {
       avatar.innerHTML = `<img src="/codex.png" width="24" height="24" style="display:block;" alt="Codex">`;
+    } else if (currentAgent === 'agy') {
+      // Antigravity 无官方 logo 资源，v1 用字母头像（区别于 Claude/Codex 图标）
+      avatar.textContent = 'A';
     } else {
       avatar.innerHTML = `<img src="/claude.png" width="24" height="24" style="display:block;" alt="Claude">`;
     }
@@ -2845,6 +2855,10 @@
     const normalized = normalizeAgent(agent);
     if (normalized === 'codex') {
       return '删除本会话将同步删去本地 Codex rollout 历史与线程记录，不可恢复。确认删除？';
+    }
+    if (normalized === 'agy') {
+      // agy 会话删除只清 cc-web 记录；agy 自己的 conversation 存储不做联动删除
+      return '删除本会话将清除 cc-web 中的会话记录（agy 本地对话存储不受影响）。确认删除？';
     }
     return '删除本会话将同步删去本地 Claude 中的会话历史，不可恢复。确认删除？';
   }
@@ -3621,6 +3635,12 @@
 	      });
 	      return;
 	    }
+	    if (currentAgent === 'agy') {
+	      // agy 模型跟随激活的 API 模板 defaultModel，无固定候选列表（gemini 系列均可）
+	      const label = currentModel || '跟随激活模板的 defaultModel';
+	      appendSystemMessage(`当前 agy 模型: ${label}\n切换请输入 /model <gemini 模型名>（如 /model gemini-4-neon）`);
+	      return;
+	    }
 	    showOptionPicker('选择模型', MODEL_OPTIONS, currentModel, (value) => {
 	      send({ type: 'message', text: `/model ${value}`, sessionId: currentSessionId, mode: currentMode, agent: currentAgent });
     });
@@ -3784,6 +3804,10 @@
   });
   importSessionBtn.addEventListener('click', () => {
     newChatDropdown.hidden = true;
+    if (currentAgent === 'agy') {
+      appendSystemMessage('agy 暂不支持导入本地会话');
+      return;
+    }
     if (currentAgent === 'codex') {
       showImportCodexSessionModal();
     } else {
@@ -3978,6 +4002,7 @@
   let _onNotifyTestResult = null;
   let _onModelConfig = null;
   let _onCodexConfig = null;
+  let _onAgyConfig = null;
   let _onFetchModelsResult = null;
   let _onCodexSessions = null;
   let _onClaudeLocalConfig = null;
@@ -4257,6 +4282,7 @@
   function showSettingsPanel() {
     send({ type: 'get_model_config' });
     send({ type: 'get_codex_config' });
+    send({ type: 'get_agy_config' });
     send({ type: 'get_notify_config' });
 
     const overlay = document.createElement('div');
@@ -4287,6 +4313,15 @@
         <button class="btn-save" id="codex-save-btn">保存 Codex 配置</button>
       </div>
       <div class="settings-status" id="codex-status"></div>
+
+      <div class="settings-divider"></div>
+
+      <div class="settings-section-title">Antigravity API 配置</div>
+      <div id="agy-config-area"></div>
+      <div class="settings-actions">
+        <button class="btn-save" id="agy-save-btn">保存 Antigravity 配置</button>
+      </div>
+      <div class="settings-status" id="agy-status"></div>
 
       <div class="settings-divider"></div>
 
@@ -4941,6 +4976,181 @@
       showCodexStatus('已保存', 'success');
     });
 
+    // === Antigravity(agy) Config UI ===
+    // 与 Claude / Codex 配置完全独立：agy 走 Gemini 原生协议，模板须为 gemini 系列模型
+    const agyConfigArea = panel.querySelector('#agy-config-area');
+    const agyStatus = panel.querySelector('#agy-status');
+    const agySaveBtn = panel.querySelector('#agy-save-btn');
+
+    let agyEditingTemplates = [];
+    let agyActiveTemplate = '';
+
+    function showAgyStatus(msg, type) {
+      agyStatus.textContent = msg;
+      agyStatus.className = 'settings-status ' + (type || '');
+    }
+
+    function renderAgyConfigArea() {
+      const tplOptions = agyEditingTemplates.map((tpl) =>
+        `<option value="${escapeHtml(tpl.name)}"${tpl.name === agyActiveTemplate ? ' selected' : ''}>${escapeHtml(tpl.name)}</option>`
+      ).join('');
+
+      if (agyEditingTemplates.length === 0) {
+        agyConfigArea.innerHTML = `
+          <div class="settings-field">
+            <label>激活模板</label>
+            <div style="display:flex;gap:6px;align-items:center">
+              <select class="settings-select" id="agy-tpl-select" style="flex:1">
+                <option value="" selected>（未配置）</option>
+                <option value="__new__">+ 新建模板</option>
+              </select>
+            </div>
+          </div>
+          <div class="settings-inline-note">
+            Antigravity 通过 Gemini 原生协议模板连接（例如 Carbon）。请新建一个模板，默认模型须为 gemini 系列（如 gemini-4-neon）。
+          </div>
+        `;
+        panel.querySelector('#agy-tpl-select').addEventListener('change', (e) => {
+          if (e.target.value === '__new__') openAgyTplModal();
+        });
+        return;
+      }
+
+      const currentTpl = agyEditingTemplates.find((tpl) => tpl.name === agyActiveTemplate);
+      const summaryKey = currentTpl?.apiKey ? '已设置' : '未设置';
+      const summaryBase = currentTpl?.apiBase ? escapeHtml(currentTpl.apiBase) : '未设置';
+      const summaryModel = currentTpl?.defaultModel ? escapeHtml(currentTpl.defaultModel) : '未设置';
+
+      agyConfigArea.innerHTML = `
+        <div class="settings-field">
+          <label>激活模板</label>
+          <div style="display:flex;gap:6px;align-items:center">
+            <select class="settings-select" id="agy-tpl-select" style="flex:1">
+              ${tplOptions}
+              <option value="__new__">+ 新建模板</option>
+            </select>
+            <button class="btn-test" id="agy-tpl-edit" style="padding:4px 10px">编辑</button>
+            <button class="btn-test" id="agy-tpl-del" title="删除" style="padding:4px 8px">删除</button>
+          </div>
+        </div>
+        <div class="settings-inline-note">
+          当前模板：<strong>${escapeHtml(currentTpl?.name || '未选择')}</strong> · API Key：<code>${summaryKey}</code> · API Base：<code>${summaryBase}</code> · 默认模型：<code>${summaryModel}</code>
+        </div>
+      `;
+
+      panel.querySelector('#agy-tpl-select').addEventListener('change', (e) => {
+        if (e.target.value === '__new__') {
+          openAgyTplModal();
+        } else {
+          agyActiveTemplate = e.target.value;
+          renderAgyConfigArea();
+        }
+      });
+      panel.querySelector('#agy-tpl-edit').addEventListener('click', () => {
+        openAgyTplModal(agyActiveTemplate);
+      });
+      panel.querySelector('#agy-tpl-del').addEventListener('click', () => {
+        if (!agyActiveTemplate) return;
+        if (!confirm(`确认删除 Antigravity 模板「${agyActiveTemplate}」?`)) return;
+        agyEditingTemplates = agyEditingTemplates.filter((tpl) => tpl.name !== agyActiveTemplate);
+        agyActiveTemplate = agyEditingTemplates[0]?.name || '';
+        renderAgyConfigArea();
+      });
+    }
+
+    function openAgyTplModal(tplName = '') {
+      const current = tplName
+        ? agyEditingTemplates.find((tpl) => tpl.name === tplName)
+        : null;
+      const draft = current
+        ? { name: current.name, apiKey: current.apiKey || '', apiBase: current.apiBase || '', defaultModel: current.defaultModel || '' }
+        : { name: '', apiKey: '', apiBase: '', defaultModel: '' };
+      const modalOverlay = document.createElement('div');
+      modalOverlay.className = 'settings-overlay';
+      modalOverlay.style.zIndex = '10001';
+      const modal = document.createElement('div');
+      modal.className = 'settings-panel';
+      modal.style.maxWidth = '460px';
+      modal.innerHTML = `
+        <div class="settings-header">
+          <h3>${current ? `编辑模板: ${escapeHtml(current.name)}` : '新建 Antigravity 模板'}</h3>
+          <button class="settings-close" id="agy-tpl-modal-close">&times;</button>
+        </div>
+        <div class="settings-field">
+          <label>模板名称</label>
+          <input type="text" id="agy-tpl-name" placeholder="例如 Carbon" value="${escapeHtml(draft.name)}">
+        </div>
+        <div class="settings-field">
+          <label>API Key</label>
+          <input type="text" id="agy-tpl-apikey" placeholder="sk-..." value="${escapeHtml(draft.apiKey)}">
+        </div>
+        <div class="settings-field">
+          <label>API Base URL</label>
+          <input type="text" id="agy-tpl-apibase" placeholder="https://..." value="${escapeHtml(draft.apiBase)}">
+        </div>
+        <div class="settings-field">
+          <label>默认模型（gemini 系列）</label>
+          <input type="text" id="agy-tpl-model" placeholder="gemini-4-neon" value="${escapeHtml(draft.defaultModel)}">
+        </div>
+        <div class="settings-inline-note">
+          agy 只支持 gemini 系列模型（如 gemini-4-neon）。此处配置独立于 Claude / Codex，互不影响。
+        </div>
+        <div class="settings-actions">
+          <button class="btn-save" id="agy-tpl-ok">确定</button>
+        </div>
+      `;
+      modalOverlay.appendChild(modal);
+      document.body.appendChild(modalOverlay);
+      const closeModal = () => document.body.removeChild(modalOverlay);
+      modal.querySelector('#agy-tpl-modal-close').addEventListener('click', closeModal);
+      modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) closeModal(); });
+      modal.querySelector('#agy-tpl-ok').addEventListener('click', () => {
+        const name = modal.querySelector('#agy-tpl-name').value.trim();
+        const apiKey = modal.querySelector('#agy-tpl-apikey').value.trim();
+        const apiBase = modal.querySelector('#agy-tpl-apibase').value.trim();
+        const defaultModel = modal.querySelector('#agy-tpl-model').value.trim();
+        if (!name) { alert('请填写模板名称'); return; }
+        if (!apiKey) { alert('请填写 API Key'); return; }
+        if (!apiBase) { alert('请填写 API Base URL'); return; }
+        if (!defaultModel) { alert('请填写默认模型'); return; }
+        if (!/^gemini/i.test(defaultModel)) { alert('agy 只支持 gemini 系列模型（如 gemini-4-neon）'); return; }
+        const existing = agyEditingTemplates.find((tpl) => tpl.name === name);
+        if (existing && existing !== current) { alert('模板名称已存在'); return; }
+        if (current) {
+          current.name = name;
+          current.apiKey = apiKey;
+          current.apiBase = apiBase;
+          current.defaultModel = defaultModel;
+        } else {
+          agyEditingTemplates.push({ name, apiKey, apiBase, defaultModel });
+        }
+        agyActiveTemplate = name;
+        closeModal();
+        renderAgyConfigArea();
+      });
+    }
+
+    _onAgyConfig = (config) => {
+      const cfg = config || {};
+      agyEditingTemplates = (cfg.templates || []).map((tpl) => ({
+        name: tpl.name || '',
+        apiKey: tpl.apiKey || '',
+        apiBase: tpl.apiBase || '',
+        defaultModel: tpl.defaultModel || '',
+      }));
+      agyActiveTemplate = cfg.activeTemplate || (agyEditingTemplates[0]?.name || '');
+      renderAgyConfigArea();
+    };
+
+    agySaveBtn.addEventListener('click', () => {
+      const config = {
+        activeTemplate: agyActiveTemplate,
+        templates: agyEditingTemplates,
+      };
+      send({ type: 'save_agy_config', config });
+      showAgyStatus('已保存', 'success');
+    });
+
     _onCodexLocalConfig = (msg) => {
       const config = msg.config || {};
       const modalOverlay = document.createElement('div');
@@ -5025,6 +5235,7 @@
     _onNotifyTestResult = null;
     _onModelConfig = null;
     _onCodexConfig = null;
+    _onAgyConfig = null;
     _onFetchModelsResult = null;
     _onClaudeLocalConfig = null;
     _onCodexLocalConfig = null;

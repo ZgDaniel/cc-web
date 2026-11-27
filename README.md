@@ -1,6 +1,6 @@
 # CC-Web
 
-Claude Code / Codex 轻量级 Web 远程工具 — 在浏览器中与本机 CLI Agent 交互。
+Claude Code / Codex / Antigravity(agy) 轻量级 Web 远程工具 — 在浏览器中与本机 CLI Agent 交互。
 
 ![Node.js](https://img.shields.io/badge/Node.js-22+-339933?logo=node.js&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
@@ -29,6 +29,7 @@ https://github.com/ZgDaniel/cc-web 给我装！
 - **本地历史导入** — Claude 可导入 `~/.claude/projects/` 会话；Codex 可导入 `~/.codex/sessions/` rollout 历史
 - **后台任务** — 关闭浏览器后 Claude 进程继续运行，完成后推送通知，支持 PushPlus / Telegram / Server酱 / 飞书机器人 / QQ（Qmsg）
 - **多 API 切换** — 可配置多个 API 方案，一键切换，即时生效
+- **三 Agent 支持** — Claude / Codex / Antigravity(agy) 并列可选；Antigravity 走 Gemini 原生协议，API 配置独立（`config/agy.json`，设置面板可视化编辑，首次自动从模板初始化）
 - **开发者配置** — 可保存主机SSH信息、github token，实现快速管理远程主机、管理github仓库
 
 ## 前提条件
@@ -38,6 +39,10 @@ https://github.com/ZgDaniel/cc-web 给我装！
   ```bash
   npm install -g @anthropic-ai/claude-code
   npm install -g @openai/codex
+  ```
+- **Antigravity CLI**（可选，需要用 agy Agent 时安装）
+  ```bash
+  npm i -g @google-antigravity/cli
   ```
 
 ## 快速开始
@@ -76,6 +81,7 @@ copy .env.example .env  & REM 可选
 | `PORT` | 否 | `8002` | 服务监听端口 |
 | `CLAUDE_PATH` | 否 | `claude` | Claude CLI 可执行文件路径 |
 | `CODEX_PATH` | 否 | `codex` | Codex CLI 可执行文件路径 |
+| `AGY_PATH` | 否 | `~/.local/bin/agy` | Antigravity CLI 可执行文件路径 |
 | `CC_WEB_CONFIG_DIR` | 否 | `./config` | 配置目录覆写（主要供隔离测试使用） |
 | `CC_WEB_SESSIONS_DIR` | 否 | `./sessions` | 会话目录覆写（主要供隔离测试使用） |
 | `CC_WEB_LOGS_DIR` | 否 | `./logs` | 日志目录覆写（主要供隔离测试使用） |
@@ -111,7 +117,7 @@ copy .env.example .env  & REM 可选
 cc-web/
 ├── server.js              # Node.js 后端（HTTP + WebSocket + 进程管理 + 通知）
 ├── lib/
-│   ├── agent-runtime.js    # Claude / Codex 运行时适配层
+│   ├── agent-runtime.js    # Claude / Codex / Antigravity 运行时适配层
 │   └── codex-rollouts.js   # Codex rollout 历史解析
 ├── public/
 │   ├── index.html          # 页面结构
@@ -120,6 +126,7 @@ cc-web/
 │   └── sw.js               # Service Worker（移动端推送通知）
 ├── config/
 │   ├── codex.json          # Codex 独立配置（运行时生成）
+│   ├── agy.json            # Antigravity 专属 API 配置（运行时生成，首次自动初始化）
 │   ├── notify.json         # 通知渠道配置（运行时生成）
 │   └── auth.json           # 密码配置（运行时生成）
 ├── sessions/               # 对话历史 JSON 文件（运行时生成）
@@ -127,7 +134,8 @@ cc-web/
 ├── scripts/
 │   ├── regression.js       # 隔离式回归脚本
 │   ├── mock-claude.js      # 回归用 mock Claude CLI
-│   └── mock-codex.js       # 回归用 mock Codex CLI
+│   ├── mock-codex.js       # 回归用 mock Codex CLI
+│   └── mock-agy.js         # 回归用 mock Antigravity CLI
 ├── .env.example            # 环境变量模板
 ├── start.bat               # Windows 一键启动脚本
 ├── .gitignore
@@ -140,15 +148,15 @@ cc-web/
 ### 进程模型
 
 ```
-浏览器 ←WebSocket→ Node.js (server.js) ←文件I/O→ Claude / Codex CLI (detached)
+浏览器 ←WebSocket→ Node.js (server.js) ←文件I/O→ Claude / Codex / Antigravity CLI (detached)
 ```
 
-- 每条用户消息会根据当前会话 Agent，spawn Claude 或 Codex 子进程
+- 每条用户消息会根据当前会话 Agent，spawn Claude、Codex 或 Antigravity 子进程
 - 进程使用 `detached: true` + `proc.unref()`，独立于 Node.js 生命周期
 - stdin/stdout/stderr 通过文件传递（`sessions/{id}-run/`），不使用 pipe
 - PID 持久化到文件，服务重启后自动恢复（`recoverProcesses()`）
 - 使用 `FileTailer` 实时监听输出文件变化，流式推送给前端
-- Claude / Codex 的 spawn spec 与事件解析分别由 `lib/agent-runtime.js` 管理
+- 三个 Agent 的 spawn spec 与事件解析由 `lib/agent-runtime.js` 统一管理
 
 ### 后台任务流程
 

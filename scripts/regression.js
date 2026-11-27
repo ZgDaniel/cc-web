@@ -8,7 +8,7 @@
  * 隔离机制：
  *   - 抢空闲端口 + mkdtemp 建临时根
  *   - 通过 CC_WEB_CONFIG_DIR/SESSIONS_DIR/LOGS_DIR/HOME 环境变量指向临时目录
- *   - CLAUDE_PATH/CODEX_PATH 指向 mock-claude.js / mock-codex.js
+ *   - CLAUDE_PATH/CODEX_PATH/AGY_PATH 指向 mock-claude.js / mock-codex.js / mock-agy.js
  *
  * 断言：nextMessage 轮询 messages 数组（50ms 间隔，15s 超时），
  *      process.log 直接 grep process_spawn 行校验 spawn 参数。
@@ -28,6 +28,12 @@
  *   - Codex /goal 兼容提示 + /loop 持久化调度与取消
  *   - Native session 导入（Claude .jsonl + Codex rollout + SQLite）
  *   - Codex 导入删除（JSON + rollout + SQLite thread 三处清理）
+ *   - Antigravity (agy) 接入：API 配置独立于 Claude/Codex（save_agy_config 通道、
+ *     激活非 gemini 的 claude 模板不影响 agy + 无可用模板拒绝建会话）+ spawn 参数
+ *     （--settings 内联 modelProvider、-r resume、权限旗标映射）+ init 回写
+ *     conversation id + 工具调用配对 + 流式 text_delta + 水位快照（Gemini 并列相加
+ *     口径）+ /compact /model 拦截与图片附件拦截 + exit-0-stderr 报错兜底 + /init
+ *     复用 Codex 任务书
  *
  * 安全/健壮性覆盖（5 项目标 + 7 项断言）：
  *   - 改密失效 + 新 token 立即可用 + 并发连接被踢下线（testPasswordChangeAtomicity）
@@ -54,6 +60,7 @@ const REPO_DIR = path.resolve(__dirname, '..');
 const SERVER_PATH = path.join(REPO_DIR, 'server.js');
 const MOCK_CLAUDE = path.join(REPO_DIR, 'scripts', 'mock-claude.js');
 const MOCK_CODEX = path.join(REPO_DIR, 'scripts', 'mock-codex.js');
+const MOCK_AGY = path.join(REPO_DIR, 'scripts', 'mock-agy.js');
 
 function mkdirp(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -529,6 +536,7 @@ async function main() {
     HOME: homeDir,
     CLAUDE_PATH: MOCK_CLAUDE,
     CODEX_PATH: MOCK_CODEX,
+    AGY_PATH: MOCK_AGY,
     // 心跳间隔压到 400ms：主链路全程覆盖多轮 ping/pong，验证心跳不干扰正常消息流
     CC_WEB_WS_PING_INTERVAL_MS: '400',
   }, async () => {
@@ -978,6 +986,171 @@ async function main() {
     assert(!fs.existsSync(path.join(sessionsDir, `${importedSessionId}.json`)), 'Deleting Codex session did not remove session JSON');
     assert(!fs.existsSync(codexFixture.rolloutPath), 'Deleting Codex session did not remove rollout file');
     assert(sql(codexFixture.stateDb, `select count(*) from threads where id='${codexFixture.threadId}'`) === '0', 'Deleting Codex session did not remove thread row');
+
+    // ===== Antigravity (agy) 接入回归 =====
+    // 前置 1：激活的 claude 模板是非 gemini 模型（模拟生产中 claude 用韦佬-GLM）
+    ws.send(JSON.stringify({
+      type: 'save_model_config',
+      config: {
+        mode: 'custom',
+        activeTemplate: 'Claude Regression',
+        templates: [
+          {
+            name: 'Claude Regression',
+            apiKey: 'sk-claude-regression',
+            apiBase: 'https://claude.example.com',
+            defaultModel: 'claude-regression-opus',
+          },
+          {
+            name: 'Gemini Regression',
+            apiKey: 'sk-gemini-regression',
+            apiBase: 'https://gemini.example.com',
+            defaultModel: 'gemini-4-neon',
+          },
+        ],
+      },
+    }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'model_config' && msg.config?.activeTemplate === 'Claude Regression');
+
+    // 前置 2：agy 专属配置走独立通道 save_agy_config（claude 模板列表里有 gemini
+    // 模板也不该被 agy 看到——agy 只认 agy.json），掩码回包校验
+    ws.send(JSON.stringify({
+      type: 'save_agy_config',
+      config: {
+        activeTemplate: 'Agy Regression',
+        templates: [
+          {
+            name: 'Agy Regression',
+            apiKey: 'sk-agy-regression',
+            apiBase: 'https://agy-gemini.example.com',
+            defaultModel: 'gemini-4-neon',
+          },
+        ],
+      },
+    }));
+    const agyCfgAck = await nextMessage(messages, ws, (msg) => msg.type === 'agy_config' && (msg.config?.templates || []).some((t) => t.name === 'Agy Regression'));
+    const agyCfgTpl = (agyCfgAck.config?.templates || [])[0] || {};
+    assert(agyCfgTpl.apiKey.includes('****') && !agyCfgTpl.apiKey.includes('sk-agy-regression'), `agy config ack should mask apiKey (got ${agyCfgTpl.apiKey})`);
+    assert(agyCfgTpl.apiBase === 'https://agy-gemini.example.com', 'agy config ack should echo apiBase');
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /Antigravity 配置已保存/.test(msg.message || ''));
+
+    // 掩码往返：把回包里已掩码的 apiKey 原样存回去（前端"不改 Key 直接保存"的流程），
+    // 服务端应保留磁盘上的原始 Key——后面 new_session 能正常建出可用会话即为验证
+    ws.send(JSON.stringify({
+      type: 'save_agy_config',
+      config: agyCfgAck.config,
+    }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'agy_config' && (msg.config?.templates || []).length === 1);
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /Antigravity 配置已保存/.test(msg.message || ''));
+    const agyStoredCfg = JSON.parse(fs.readFileSync(path.join(configDir, 'agy.json'), 'utf8'));
+    assert(agyStoredCfg.templates?.[0]?.apiKey === 'sk-agy-regression', `masked save round-trip should preserve the stored apiKey (got ${agyStoredCfg.templates?.[0]?.apiKey})`);
+
+    const agyCwd = path.join(tempRoot, 'agy-space');
+    mkdirp(agyCwd);
+    ws.send(JSON.stringify({ type: 'new_session', agent: 'agy', cwd: agyCwd, mode: 'yolo' }));
+    const agySession = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'agy' && msg.cwd === agyCwd);
+    assert(agySession.model === 'gemini-4-neon', `agy new_session model should follow the dedicated agy config, not the claude template list (got ${agySession.model})`);
+
+    // agy 无 /compact：拦截并友好提示（不得字面执行一轮）
+    ws.send(JSON.stringify({ type: 'message', text: '/compact', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    const agyCompactRefusal = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /agy 暂不支持 \/compact/.test(msg.message || ''));
+    assert(/没有上下文压缩命令/.test(agyCompactRefusal.message || ''), 'agy /compact refusal should explain there is no compact command');
+
+    // /model 校验：非 gemini 拒绝；无参回显当前模板模型
+    ws.send(JSON.stringify({ type: 'message', text: '/model gpt-5.5', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /agy 只支持 gemini 系列模型/.test(msg.message || ''));
+    ws.send(JSON.stringify({ type: 'message', text: '/model', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    const agyModelShow = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /当前 agy 模型/.test(msg.message || ''));
+    assert(/gemini-4-neon/.test(agyModelShow.message || ''), 'agy /model without args should echo the current template model');
+
+    // 图片附件拦截（agy v1 无图片注入通道；file 类附件不受影响）
+    const agyImage = await uploadAttachment(port, token, {
+      filename: 'agy-test.png',
+      mime: 'image/png',
+      data: Buffer.from('agy-image'),
+    });
+    ws.send(JSON.stringify({ type: 'message', text: 'agy image should be rejected', sessionId: agySession.sessionId, attachments: [agyImage], mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'error' && /agy 暂不支持图片附件/.test(msg.message || ''));
+
+    // 首轮：init 回写 agyConversationId → 工具调用 + 流式回复 + 水位快照
+    // （mock 确定性口径：input 500 + cache_read 300 = 800，Gemini 并列相加；窗口常量 1M）
+    ws.send(JSON.stringify({ type: 'message', text: 'first agy prompt with pwd', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    const agyToolStart = await nextMessage(messages, ws, (msg) => msg.type === 'tool_start' && msg.name === 'run_command');
+    assert(/pwd/.test(JSON.stringify(agyToolStart.input || {})), 'agy tool_start should carry sanitized run_command parameters');
+    await nextMessage(messages, ws, (msg) => msg.type === 'tool_end' && msg.toolUseId === agyToolStart.toolUseId);
+    await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /resume=false/.test(msg.text || ''));
+    const agyUsage = await nextMessage(messages, ws, (msg) => msg.type === 'usage' && msg.sessionId === agySession.sessionId);
+    assert(agyUsage.contextTokens === 800, `agy usage snapshot contextTokens should be input 500 + cache_read 300 = 800 (got ${agyUsage.contextTokens})`);
+    assert(agyUsage.windowTokens === 1000000, `agy usage snapshot windowTokens should be 1M constant (got ${agyUsage.windowTokens})`);
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+
+    const agySessionPath = path.join(sessionsDir, `${agySession.sessionId}.json`);
+    const agyStored = JSON.parse(fs.readFileSync(agySessionPath, 'utf8'));
+    assert(agyStored.agyConversationId, 'agy conversation id should be persisted from init event');
+    assert(agyStored.contextUsage?.contextTokens === 800 && agyStored.contextUsage?.windowTokens === 1000000, 'agy session should persist contextUsage watermark snapshot');
+    const agyLastAssistant = (agyStored.messages || []).filter((m) => m.role === 'assistant').pop();
+    assert(/Antigravity mock \(resume=false\): first agy prompt with pwd/.test(agyLastAssistant?.content || ''), 'agy streamed deltas should accumulate into the full assistant message');
+
+    // spawn 参数：--settings 内联 modelProvider、模板模型、yolo 权限旗标、stream-json 输出
+    const agySpawnLine = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.includes('"event":"process_spawn"') && line.includes(agySession.sessionId.slice(0, 8)) && line.includes('"agent":"agy"'))
+      .pop() || '';
+    // process.log 行本身是 JSON，args 内的引号以 \" 转义形态出现
+    assert(agySpawnLine.includes('--settings {\\"modelProvider\\":\\"gemini\\"}'), 'agy spawn should inline modelProvider settings');
+    assert(agySpawnLine.includes('--model gemini-4-neon'), 'agy spawn should carry the template gemini model');
+    assert(agySpawnLine.includes('--dangerously-skip-permissions'), 'agy yolo mode should skip permission prompts');
+    assert(agySpawnLine.includes('--output-format stream-json'), 'agy spawn should request stream-json output');
+
+    // /init：agy 无内建命令，cc-web 喂通用任务书 → AGENTS.md 落盘
+    ws.send(JSON.stringify({ type: 'message', text: '/init', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /AGENTS\.md/.test(msg.message || ''));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+    assert(fs.existsSync(path.join(agyCwd, 'AGENTS.md')), 'agy /init should generate AGENTS.md in the workspace');
+
+    // 第二轮（plan 模式）：-r 复用 conversation id 续聊
+    ws.send(JSON.stringify({ type: 'message', text: 'second agy prompt', sessionId: agySession.sessionId, mode: 'plan', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /resume=true/.test(msg.text || ''));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+    const agyResumeSpawn = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.includes('"event":"process_spawn"') && line.includes(agySession.sessionId.slice(0, 8)) && line.includes('"agent":"agy"'))
+      .pop() || '';
+    assert(agyResumeSpawn.includes(`-r ${agyStored.agyConversationId}`), 'agy second run should resume with -r <agyConversationId>');
+    assert(agyResumeSpawn.includes('--mode plan'), 'agy plan mode should map to --mode plan');
+
+    // 出错陷阱：API 报错但 exit 0 + 无 NDJSON 事件 + stderr → rawCompletionError 兜底判错
+    // （UI 不得显示"任务完成却无任何输出"）
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger agy api error', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    const agyError = await nextMessage(messages, ws, (msg) => msg.type === 'error' && /agy 任务失败/.test(msg.message || ''));
+    assert(/Upstream model overloaded/.test(agyError.message || ''), 'agy exit-0 stderr error should surface via rawCompletionError fallback');
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+
+    // 删除会话：仅清 cc-web 记录（agy 本地对话存储无联动删除，对照 Codex 的三处清理）
+    ws.send(JSON.stringify({ type: 'delete_session', sessionId: agySession.sessionId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list' && !msg.sessions.some((s) => s.id === agySession.sessionId));
+    assert(!fs.existsSync(agySessionPath), 'Deleting agy session did not remove session JSON');
+
+    // 清空 agy 专属配置 → 拒绝创建 agy 会话（而不是建出用不了的会话）；
+    // claude 模板列表里仍有 gemini 模板也救不了——agy 只认自己的配置
+    ws.send(JSON.stringify({
+      type: 'save_agy_config',
+      config: { activeTemplate: '', templates: [] },
+    }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'agy_config' && (msg.config?.templates || []).length === 0);
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /Antigravity 配置已保存/.test(msg.message || ''));
+    ws.send(JSON.stringify({ type: 'new_session', agent: 'agy', cwd: agyCwd, mode: 'yolo' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'error' && /Antigravity API 配置/.test(msg.message || ''));
+    assert(true, 'agy new_session without a usable agy template should be rejected');
+
+    // 恢复 local 模式，不污染后续断言的模型配置状态
+    ws.send(JSON.stringify({
+      type: 'save_model_config',
+      config: { mode: 'local', activeTemplate: '', templates: [] },
+    }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'model_config' && msg.config?.mode === 'local');
 
     // Password change must atomically invalidate all prior tokens (incl. concurrent sessions)
     // and issue a fresh token to the active connection. Old token used on a new WS must

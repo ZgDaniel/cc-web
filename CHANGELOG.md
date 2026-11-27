@@ -1,5 +1,13 @@
 # 更新记录
 
+## v1.7.0
+
+### 新功能
+
+- **Antigravity（agy）接入，成为第三个 Agent**：新建会话下拉中可选 Antigravity（与 Claude / Codex 并列）。基于 Gemini 原生协议（`--settings` 内联 `modelProvider` + `GEMINI_API_KEY` / `GOOGLE_GEMINI_BASE_URL` 环境变量注入，不落盘、不依赖全局配置）；支持流式回复、工具调用展示、上下文窗口水位（Gemini 口径：input 与 cache_read 并列相加，窗口常量 1M）；多轮对话用 `-r <conversation_id>` 续聊；权限模式映射 yolo→`--dangerously-skip-permissions`、plan→`--mode plan`、default→`--mode accept-edits`；`/model` 支持 gemini 系列模型切换（非 gemini 拒绝），`/init` 复用通用任务书生成 AGENTS.md；v1 暂不支持图片附件（发送时友好拦截）与 `/compact`（拦截并提示）
+- **Antigravity 独立 API 配置**：设置面板新增「Antigravity API 配置」区块（Codex 区块下方），与 Claude 模板、Codex profile 完全独立互不影响；配置存 `config/agy.json`（`{ activeTemplate, templates: [{name, apiKey, apiBase, defaultModel}] }`，0600 权限原子写）。**首次启动自动初始化**：从 Claude 模板列表复制名为「Carbon」的模板作为唯一模板并激活（找不到则为空配置，由界面引导填写）。模板默认模型必须为 gemini 系列（前后端双重校验）；已建会话绑定建会话时的模板，之后改配置不影响旧会话；API Key 界面全程掩码显示，不改则保留原值
+- agy 无可用模板（未配置 / 字段不齐 / 非 gemini 模型）时拒绝创建会话并明确提示，不再建出用不了的会话；agy 上游报错但进程 exit 0 的场景（错误只落 stderr）也能正确判错提示，不会出现「任务完成却无输出」
+
 ## v1.6.1
 
 ### 新功能

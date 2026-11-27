@@ -1,6 +1,6 @@
 # CC-Web
 
-A lightweight browser interface for Claude Code and Codex, designed to keep each agent close to its native CLI workflow while sharing the same web shell.
+A lightweight browser interface for Claude Code, Codex, and Antigravity (agy), designed to keep each agent close to its native CLI workflow while sharing the same web shell.
 
 ![Node.js](https://img.shields.io/badge/Node.js-22+-339933?logo=node.js&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
@@ -16,8 +16,9 @@ A lightweight browser interface for Claude Code and Codex, designed to keep each
 ## Features
 
 - **Lightweight runtime**: low backend overhead, browser-based control panel.
-- **Dual-agent sessions**: create Claude or Codex sessions on the same backend core.
-- **Agent-isolated views**: switching Claude / Codex only shows that agent's sessions, recent state, settings, and import entry points.
+- **Multi-agent sessions**: create Claude, Codex, or Antigravity (agy) sessions on the same backend core.
+- **Antigravity (agy) support**: Gemini-native protocol with fully independent API config (`config/agy.json`, editable in the settings panel, auto-initialized from the Carbon template on first use).
+- **Agent-isolated views**: switching agents only shows that agent's sessions, recent state, settings, and import entry points.
 - **Agent-specific settings**: Claude keeps template-based model config; Codex has its own path, default model, mode, and search settings.
 - **Multi-session management**: create, switch, rename, and delete sessions; deleting a session also removes the local Claude history record.
 - **Local history import**: import Claude history from `~/.claude/projects/` and Codex rollout history from `~/.codex/sessions/`.
@@ -37,6 +38,12 @@ A lightweight browser interface for Claude Code and Codex, designed to keep each
 ```bash
 npm install -g @anthropic-ai/claude-code
 npm install -g @openai/codex
+```
+
+- **Antigravity CLI** (optional, only if you use the agy agent)
+
+```bash
+npm i -g @google-antigravity/cli
 ```
 
 ## Quick Start
@@ -74,6 +81,7 @@ After startup, open `http://localhost:8002` and sign in with your password.
 | `PORT` | No | `8002` | Service port |
 | `CLAUDE_PATH` | No | `claude` | Executable path to Claude CLI |
 | `CODEX_PATH` | No | `codex` | Executable path to Codex CLI |
+| `AGY_PATH` | No | `~/.local/bin/agy` | Executable path to Antigravity CLI |
 | `PUSHPLUS_TOKEN` | No | - | PushPlus token (migrated into notification config on first start) |
 
 ### Notification Configuration
@@ -106,7 +114,7 @@ Passwords are stored in `config/auth.json` and support generation + UI updates:
 cc-web/
 ├── server.js              # Node.js backend (HTTP + WebSocket + process management + notifications)
 ├── lib/
-│   ├── agent-runtime.js    # Claude / Codex runtime adapter
+│   ├── agent-runtime.js    # Claude / Codex / Antigravity runtime adapter
 │   └── codex-rollouts.js   # Codex rollout history parser
 ├── public/
 │   ├── index.html          # UI structure
@@ -115,6 +123,7 @@ cc-web/
 │   └── sw.js               # Service Worker (mobile notifications)
 ├── config/
 │   ├── codex.json          # Codex isolated config (generated at runtime)
+│   ├── agy.json            # Antigravity API config (generated at runtime, auto-initialized)
 │   ├── notify.json         # Notification channel config (generated at runtime)
 │   └── auth.json           # Auth config (generated at runtime)
 ├── sessions/               # Chat history JSON files (generated at runtime)
@@ -133,10 +142,10 @@ cc-web/
 ### Process Model
 
 ```text
-Browser ←WebSocket→ Node.js (server.js) ←file I/O→ Claude / Codex CLI (detached)
+Browser ←WebSocket→ Node.js (server.js) ←file I/O→ Claude / Codex / Antigravity CLI (detached)
 ```
 
-- Each user message spawns either a Claude or Codex subprocess depending on the session agent.
+- Each user message spawns a Claude, Codex, or Antigravity subprocess depending on the session agent.
 - Subprocesses use `detached: true` + `proc.unref()` and run independently from Node.js lifecycle.
 - stdin/stdout/stderr are bridged via files in `sessions/{id}-run/`.
 - PID is persisted to disk and recovered after service restart (`recoverProcesses()`).
