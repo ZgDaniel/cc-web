@@ -9,13 +9,8 @@
   <link rel="icon" href="favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="512x512" href="favicon-512.png">
   <link rel="apple-touch-icon" href="favicon-512.png">
-  <script>
-    (function () {
-      var theme = localStorage.getItem('cc-web-theme') || 'washi';
-      document.documentElement.dataset.theme = theme;
-    })();
-  </script>
-  <link rel="stylesheet" href="style.css?v=1.7.1">
+  <script src="theme-init.js?v=1.7.2"></script>
+  <link rel="stylesheet" href="style.css?v=1.7.2">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
 </head>
 <body>
@@ -24,7 +19,7 @@
     <div class="login-box">
       <div class="login-logo">CC</div>
       <h2>CC-Web</h2>
-      <p>Claude / Codex Web Chat</p>
+      <p>Claude / Codex / Antigravity Web Chat</p>
       <form id="login-form">
         <input type="password" id="login-password" placeholder="输入密码" autocomplete="current-password" autofocus>
         <button type="submit">登录</button>
@@ -155,6 +150,6 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.1/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.0.11/purify.min.js"></script>
-  <script src="app.js?v=1.7.1"></script>
+  <script src="app.js?v=1.7.2"></script>
 </body>
 </html>

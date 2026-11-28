@@ -15,7 +15,7 @@
 
 `server.js` 中 `normalizeSession()` 在加载时统一字段默认值。**新增字段必须在 `normalizeSession` 设默认值**，保证前向兼容。
 
-当前在该函数设默认值的字段：`agent` / `claudeSessionId` / `codexThreadId` / `agyConversationId` / `agyTemplate` / `codexHomeDir` / `codexRuntimeKey` / `totalCost` / `contextUsage` / `taskMode` / `sshHostId` / `remoteCwd` / `group` / `messages`。
+当前在该函数设默认值的字段：`agent` / `claudeSessionId` / `codexThreadId` / `agyConversationId` / `agyTemplate` / `codexHomeDir` / `codexRuntimeKey` / `totalCost` / `contextUsage` / `taskMode` / `sshHostId` / `remoteCwd` / `group` / `loop` / `messages`。
 
 **不在该函数设默认值**（由创建/业务路径显式赋值）：
 - `permissionMode` — 由 `handleNewSession` / `handleMessage` 创建时赋值，默认 `'yolo'`
@@ -24,11 +24,12 @@
 
 ### 原子写（atomicWriteJson）
 
-`server.js` 中 `atomicWriteJson(path, value, options)` 是统一落盘入口，避免大型 session JSON 在写入中途崩溃导致文件撕裂：
+`server.js` 中 `atomicWriteJson(filePath, data, mode)` 是统一落盘入口，避免大型 session JSON 在写入中途崩溃导致文件撕裂：
 
 - 写 `tmp` 文件 → `fs.writeFileSync` 拿到字节 → `fs.renameSync` 替换目标（POSIX 原子）
-- 可选 `options.mode`：`saveDevConfig` / `saveCodexConfig` / `saveNotifyConfig` 等含密钥的配置强制 `0o600`，防止同机其他用户读
-- 所有 7 个 save 函数（`saveSession` / `saveBannedIPs` / `saveNotifyConfig` / `saveModelConfig` / `saveCodexConfig` / `saveDevConfig` / `saveAttachmentMeta`）以及 `lib/auth.js` 的 token/auth 写入都走原子写
+- 可选 `mode`（如 `0o600`）：`saveModelConfig` / `saveDevConfig` / `saveCodexConfig` / `saveAgyConfig` / `saveNotifyConfig` 等含密钥的配置强制 `0o600`，防止同机其他用户读
+- 所有持久化 save 函数（`saveSession` / `saveGroups` / `saveBannedIPs` / `saveNotifyConfig` / `saveModelConfig` / `saveCodexConfig` / `saveAgyConfig` / `saveDevConfig` / `saveAttachmentMeta`）以及 `lib/auth.js` 的 token/auth 写入都走原子写
+- 会话元数据由 `lib/session-store.js` 在内存中维护索引（启动扫一次，所有写/删同步更新），列表查询、分组广播与导入查重不再全量同步读盘；配置文件由 `lib/config-store.js` 按 mtime 缓存并统一掩码往返合并
 
 **关键不变量**：任何崩溃都不会让目标文件停留在半写状态——要么是旧内容，要么是新内容，绝不撕裂。
 
@@ -81,7 +82,7 @@ spawn claude/codex (detached)         ← lib/agent-runtime.js 构建命令
               │
               ├─→ 按字节偏移只读新内容
               ├─→ 缓冲半截 JSON 行
-              └─→ 推送 text_delta / tool_start / tool_end 到前端
+              └─→ 通过 `broadcastToSession` 广播 text_delta / tool_start / tool_end / done 给所有正在观看该会话的已认证客户端（多标签页/多设备同步，互不抢占）
     │
     ▼
 进程退出
@@ -170,9 +171,8 @@ CLI 执行压缩时 cc-web 把 compact 边界事件转成 `system_message`（`ki
 `/goal` 是绕过 slash 分发器的特殊路径：
 
 - 在 `handleMessage`（`server.js`）独立处理
-- Claude 原样执行原生命令；Codex `exec` 会被改写为目标创建/清除提示，使同一 Web UI 可用
+- Claude 与 Antigravity 原样执行原生 `/goal`（单进程内由 CLI Stop hook 驱动多轮并通过 `goal_feedback` 透传进度）；Codex `exec` 会被改写为目标创建/清除提示，使同一 Web UI 可用
 - 双重正则排除 `/^\/goal(?:\s|$)/i`（一处 WS switch 前、一处 `handleMessage` 内）防止走 `handleSlashCommand` switch
-- 把"继续追问条件"塞入 `pendingCompactRetries`，靠 `handleProcessComplete` 循环驱动下一轮
 - 前端 per-session LRU（cap 100）+ 三态分类 + optimistic flag 抗竞态
 
 ### `/loop` 定期执行

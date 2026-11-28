@@ -1,28 +1,16 @@
 /**
- * cc-web 前端客户端（约 5175 行，单文件 IIFE）。
+ * cc-web 前端客户端（约 6070 行，单文件零构建 IIFE）。
  *
- * 顶层组织（区间为近似值，随重构漂移）：
- *   1-141     常量 + 全局状态 + DOM 缓存
- *   160-634   主题 / 通知子页 / Dev 子页（GitHub repos + SSH hosts）
- *   636-798   session LRU 缓存
- *   799-1043  附件与图片上传
- *   1044-1448 agent/session 视图切换 + marked/hljs 配置
- *   1449-1870 socket 通信 + handleServerMessage（30 case 无 default）
- *   1870-2500 流式渲染（flushRender / renderMarkdown / createMsgElement）
- *             + tool 渲染（command_execution/reasoning/file_change/mcp_tool_call/AskUserQuestion 分流）
- *   2500-2700 Goal 状态机 + 系统消息 + 错误
- *   2700-2960 session 列表 + 侧栏手势
- *   2960-3140 斜杠菜单 + Model/Mode picker
- *   3140-3220 sendMessage
- *   3691-4453 设置面板（含模板编辑 / Codex Profile / Claude 本地配置 modal）
- *   4659-5100 新建会话 modal + Native/Codex 导入 modal
+ * 核心职责：
+ *   - 鉴权握手、WS 自动重连保态与会话切换/热缓存（sessionCache + 乱序守卫）
+ *   - 增量分块流式 Markdown 渲染（marked.lexer + DOMPurify sanitize + decorateCodeBlocks）
+ *   - 三端 Agent（Claude / Codex / Antigravity）统一交互、斜杠命令、附件上传、分组与设置面板
  *
- * 协议契约：服务端→客户端 30 个 type 在 handleServerMessage 处理；
- * 客户端→服务端消息见 server.js switch + auth 分支（共 31 type）。
- * 详见 docs/PROTOCOL.md。
+ * 协议契约：服务端→客户端 32 个 type 在 handleServerMessage 处理；
+ * 客户端→服务端 37 个 type 见 server.js auth 分支 + switch。详见 docs/PROTOCOL.md。
  *
- * 安全注意：renderMarkdown 经 DOMPurify sanitize + decorateCodeBlocks DOM API 注入受信任 UI。
- * 详细架构与契约见 docs/。
+ * 安全注意：renderMarkdown 经 DOMPurify sanitize + decorateCodeBlocks DOM API 注入受信任 UI；
+ * 首屏主题初始化外置在 public/theme-init.js 以满足无 unsafe-inline 的严格 CSP。
  */
 // === CC-Web Frontend ===
 (function () {
@@ -65,8 +53,8 @@
   const SIDEBAR_SWIPE_MAX_VERTICAL_DRIFT = 42;
 
   const MODEL_OPTIONS = [
-    { value: 'opus', label: 'Opus', desc: '最强大，1M 上下文' },
-    { value: 'sonnet', label: 'Sonnet', desc: '平衡性能，1M 上下文' },
+    { value: 'opus', label: 'Opus', desc: '旗舰推理，适合复杂任务' },
+    { value: 'sonnet', label: 'Sonnet', desc: '均衡性能，适合日常开发' },
     { value: 'haiku', label: 'Haiku', desc: '最快速，适合简单任务' },
   ];
 
@@ -99,13 +87,48 @@
 
   // --- State ---
   let ws = null;
+  // 轻量 WS 事件总线：替代单槽 _on* 全局回调，多弹窗/子页面各自订阅并独立退订，避免回调链覆盖断裂
+  const wsBus = (() => {
+    const listeners = new Map();
+    return {
+      on(event, fn) {
+        if (!listeners.has(event)) listeners.set(event, new Set());
+        listeners.get(event).add(fn);
+        return () => {
+          const set = listeners.get(event);
+          if (set) set.delete(fn);
+        };
+      },
+      once(event, fn) {
+        const off = this.on(event, (...args) => {
+          off();
+          fn(...args);
+        });
+        return off;
+      },
+      emit(event, ...args) {
+        const set = listeners.get(event);
+        if (!set || set.size === 0) return;
+        for (const fn of Array.from(set)) {
+          try { fn(...args); } catch {}
+        }
+      },
+    };
+  })();
   let authToken = localStorage.getItem('cc-web-token');
   let currentSessionId = null;
   let sessions = [];
   let groups = []; // [{ id, name }] 分组列表（服务端 group_list 同步）
   // 收起的分组（含 ''=未分组）：localStorage 记忆，点击组头切换
   const COLLAPSED_GROUPS_KEY = 'cc-web-collapsed-groups';
-  let collapsedGroups = new Set(JSON.parse(localStorage.getItem(COLLAPSED_GROUPS_KEY) || '[]'));
+  let collapsedGroups = (() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(COLLAPSED_GROUPS_KEY) || '[]');
+      return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      return new Set();
+    }
+  })();
   function toggleGroupCollapse(groupKey) {
     if (collapsedGroups.has(groupKey)) collapsedGroups.delete(groupKey);
     else collapsedGroups.add(groupKey);
@@ -119,7 +142,6 @@
   let pendingText = '';
   let renderTimer = null;
   let activeToolCalls = new Map();
-  let toolGroupCount = 0;   // 当前 .msg-tools 直接子节点数（含已有父目录）
   let hasGrouped = false;  // 本次输出是否已触发过折叠
   let cmdMenuIndex = -1;
   let currentMode = 'yolo';
@@ -182,14 +204,6 @@
   const sendBtn = $('#send-btn');
   const abortBtn = $('#abort-btn');
   const cmdMenu = $('#cmd-menu');
-
-  // --- Viewport height fix for mobile browsers ---
-  function setVH() {
-    document.documentElement.style.setProperty('--vh', `${window.innerHeight * 0.01}px`);
-  }
-  setVH();
-  window.addEventListener('resize', setVH);
-  window.addEventListener('orientationchange', () => setTimeout(setVH, 100));
 
   function buildWelcomeMarkup(agent) {
     const label = AGENT_LABELS[agent] || AGENT_LABELS.claude;
@@ -324,6 +338,7 @@
     const saveBtn = panel.querySelector('#notify-save-btn');
 
     let currentNotifyConfig = null;
+    let notifySavePending = false;
 
     function renderFields(provider) {
       renderNotifyFields(fieldsDiv, currentNotifyConfig, provider);
@@ -350,23 +365,36 @@
       document.querySelectorAll('[data-notify-summary]').forEach(el => { el.textContent = meta; });
     }
 
-    const savedOnNotifyConfig = _onNotifyConfig;
-    _onNotifyConfig = (config) => {
-      currentNotifyConfig = config;
-      providerSelect.value = config.provider || 'off';
-      renderFields(config.provider || 'off');
-      if (savedOnNotifyConfig) savedOnNotifyConfig(config);
-    };
-
-    const savedOnNotifyTestResult = _onNotifyTestResult;
-    _onNotifyTestResult = (msg) => {
-      showStatus(msg.message, msg.success ? 'success' : 'error');
-      if (savedOnNotifyTestResult) savedOnNotifyTestResult(msg);
-    };
+    const unsubs = [
+      wsBus.on('notify_config', (config) => {
+        currentNotifyConfig = config;
+        providerSelect.value = config.provider || 'off';
+        renderFields(config.provider || 'off');
+        refreshParentSummary(config);
+        if (notifySavePending) {
+          notifySavePending = false;
+          showStatus('已保存', 'success');
+        }
+      }),
+      wsBus.on('notify_test_result', (msg) => {
+        showStatus(msg.message, msg.success ? 'success' : 'error');
+      }),
+      wsBus.on('error', (errMsg) => {
+        if (notifySavePending) {
+          notifySavePending = false;
+          showStatus(errMsg || '保存失败', 'error');
+        }
+      }),
+    ];
 
     providerSelect.addEventListener('change', () => renderFields(providerSelect.value));
 
     testBtn.addEventListener('click', () => {
+      if (!isWsConnected()) {
+        showConnBanner();
+        showStatus('连接已断开，无法发送测试', 'error');
+        return;
+      }
       const config = collectConfig();
       send({ type: 'save_notify_config', config });
       showStatus('正在发送测试消息...', '');
@@ -374,17 +402,23 @@
     });
 
     saveBtn.addEventListener('click', () => {
+      if (!isWsConnected()) {
+        showConnBanner();
+        showStatus('连接已断开，未能保存', 'error');
+        return;
+      }
       const config = collectConfig();
+      notifySavePending = true;
+      showStatus('保存中…', '');
       send({ type: 'save_notify_config', config });
-      refreshParentSummary(config);
-      showStatus('已保存', 'success');
     });
 
     const closeSubpage = () => {
-      _onNotifyConfig = savedOnNotifyConfig;
-      _onNotifyTestResult = savedOnNotifyTestResult;
+      unsubs.forEach((off) => off());
+      unsubs.length = 0;
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
     };
+    overlay._cleanup = closeSubpage;
 
     panel.querySelector('.settings-back').addEventListener('click', closeSubpage);
     overlay.addEventListener('click', (e) => { if (e.target === overlay) closeSubpage(); });
@@ -435,9 +469,16 @@
     `;
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
+    const devUnsubs = [];
+    const closeDevSubpage = () => {
+      devUnsubs.forEach((off) => off());
+      devUnsubs.length = 0;
+      overlay.remove();
+    };
+    overlay._cleanup = closeDevSubpage;
     const closeBtn = panel.querySelector('#dev-close');
-    closeBtn.addEventListener('click', () => overlay.remove());
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
+    closeBtn.addEventListener('click', closeDevSubpage);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) closeDevSubpage(); });
 
     let editingRepos = [];
     let editingHosts = [];
@@ -450,7 +491,7 @@
         return;
       }
       container.innerHTML = editingRepos.map((repo, i) => `
-        <div class="settings-field" style="padding:8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px">
+        <div class="settings-field" style="padding:8px;border:1px solid var(--border-color);border-radius:6px;margin-bottom:6px">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong>${escapeHtml(repo.name || '未命名')}</strong>
             <div style="display:flex;gap:4px">
@@ -526,7 +567,7 @@
         return;
       }
       container.innerHTML = editingHosts.map((host, i) => `
-        <div class="settings-field" style="padding:8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px">
+        <div class="settings-field" style="padding:8px;border:1px solid var(--border-color);border-radius:6px;margin-bottom:6px">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong>${escapeHtml(host.name || '未命名')}</strong>
             <div style="display:flex;gap:4px">
@@ -634,7 +675,7 @@
         return;
       }
       container.innerHTML = editingZones.map((zone, i) => `
-        <div class="settings-field" style="padding:8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px">
+        <div class="settings-field" style="padding:8px;border:1px solid var(--border-color);border-radius:6px;margin-bottom:6px">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong>${escapeHtml(zone.name || '未命名')}</strong>
             <div style="display:flex;gap:4px">
@@ -702,9 +743,57 @@
     panel.querySelector('#dev-host-add').addEventListener('click', () => openHostEditModal());
     panel.querySelector('#dev-zone-add').addEventListener('click', () => openZoneEditModal());
 
+    let devSavePending = false;
+    devUnsubs.push(
+      wsBus.on('error', (errMsg) => {
+        if (devSavePending) {
+          devSavePending = false;
+          const statusEl = panel.querySelector('#dev-status');
+          if (statusEl) {
+            statusEl.textContent = errMsg || '保存失败';
+            statusEl.className = 'settings-status error';
+          }
+        }
+      }),
+      wsBus.on('dev_config', (config) => {
+        panel.querySelector('#dev-github-token').value = config.github?.token || '';
+        const cfTokenInput = panel.querySelector('#dev-cf-token');
+        cfTokenInput.value = config.cloudflare?.apiToken || '';
+        cfTokenInput.placeholder = config.cloudflare?.apiToken ? `已保存: ${config.cloudflare.apiToken}（保持不变请勿修改）` : '填写 Cloudflare API Token';
+        editingRepos = (config.github?.repos || []).map(r => ({ ...r }));
+        editingHosts = (config.ssh?.hosts || []).map(h => ({ ...h }));
+        editingZones = (config.cloudflare?.zones || []).map(z => ({ ...z }));
+        renderRepos();
+        renderHosts();
+        renderZones();
+        if (devSavePending) {
+          devSavePending = false;
+          const statusEl = panel.querySelector('#dev-status');
+          if (statusEl) {
+            statusEl.textContent = '已保存';
+            statusEl.className = 'settings-status success';
+          }
+        }
+      }),
+    );
+
     panel.querySelector('#dev-save-btn').addEventListener('click', () => {
+      const statusEl = panel.querySelector('#dev-status');
+      if (!isWsConnected()) {
+        showConnBanner();
+        if (statusEl) {
+          statusEl.textContent = '连接已断开，未能保存';
+          statusEl.className = 'settings-status error';
+        }
+        return;
+      }
       const token = panel.querySelector('#dev-github-token').value.trim();
       const cfToken = panel.querySelector('#dev-cf-token').value.trim();
+      devSavePending = true;
+      if (statusEl) {
+        statusEl.textContent = '保存中…';
+        statusEl.className = 'settings-status';
+      }
       send({
         type: 'save_dev_config',
         config: {
@@ -713,22 +802,7 @@
           cloudflare: { apiToken: cfToken, zones: editingZones },
         },
       });
-      panel.querySelector('#dev-status').textContent = '已保存';
-      panel.querySelector('#dev-status').className = 'settings-status success';
     });
-
-    _onDevConfig = (config) => {
-      panel.querySelector('#dev-github-token').value = config.github?.token || '';
-      const cfTokenInput = panel.querySelector('#dev-cf-token');
-      cfTokenInput.value = config.cloudflare?.apiToken || '';
-      cfTokenInput.placeholder = config.cloudflare?.apiToken ? `已保存: ${config.cloudflare.apiToken}（保持不变请勿修改）` : '填写 Cloudflare API Token';
-      editingRepos = (config.github?.repos || []).map(r => ({ ...r }));
-      editingHosts = (config.ssh?.hosts || []).map(h => ({ ...h }));
-      editingZones = (config.cloudflare?.zones || []).map(z => ({ ...z }));
-      renderRepos();
-      renderHosts();
-      renderZones();
-    };
   }
 
   function openThemeSubpage() {
@@ -882,16 +956,13 @@
     pruneSessionCache();
   }
 
+  // 浅更新缓存中的元数据字段（title/mode/model/contextUsage 等），避免每次 usage/mode_changed 对整份消息历史做 JSON 深拷贝
   function updateCachedSession(sessionId, updater) {
     const entry = sessionCache.get(sessionId);
-    if (!entry) return;
-    const nextSnapshot = deepClone(entry.snapshot);
-    updater(nextSnapshot);
-    entry.snapshot = nextSnapshot;
-    entry.weight = estimateSessionSnapshotWeight(nextSnapshot);
+    if (!entry || !entry.snapshot) return;
+    updater(entry.snapshot);
     entry.lastUsed = Date.now();
-    if (nextSnapshot.updated) entry.version = nextSnapshot.updated;
-    pruneSessionCache();
+    if (entry.snapshot.updated) entry.version = entry.snapshot.updated;
   }
 
   function reconcileSessionCacheWithSessions() {
@@ -1026,6 +1097,7 @@
         return;
       }
       const timeout = setTimeout(() => {
+        cleanup();
         reject(new Error('登录状态恢复超时，请刷新页面后重试。'));
       }, 8000);
 
@@ -1148,7 +1220,7 @@
   async function handleSelectedFiles(fileList) {
     const files = Array.from(fileList || []).filter(Boolean);
     if (!files.length) return;
-    if (pendingAttachments.length + files.length > 4) {
+    if (pendingAttachments.length + uploadingAttachments.length + files.length > 4) {
       appendError('单条消息最多附带 4 个附件（图片与文件混合计数）。');
       return;
     }
@@ -1324,7 +1396,6 @@
     if (!preserveStreaming) {
       renderMessages(snapshot.messages || [], { immediate: !!options.immediate });
     }
-    highlightActiveSession();
     renderSessionList();
     if (!options.skipCloseSidebar) closeSidebar();
     if (snapshot.hasUnread && !options.suppressUnreadToast) {
@@ -1421,10 +1492,13 @@
     send({ type: 'load_session', sessionId });
   }
 
-  function showCachedSession(sessionId) {
+  function showCachedSession(sessionId, options = {}) {
     const snapshot = buildCachedSessionSnapshot(sessionId);
     if (!snapshot) return false;
-    if (currentSessionId && currentSessionId !== sessionId) {
+    if (options.attachView !== false) {
+      // 命中强缓存时发轻量 attach_view 同步服务端 wsSessionMap（避免 abort 失灵或漏收同会话广播）
+      send({ type: 'attach_view', sessionId });
+    } else if (currentSessionId && currentSessionId !== sessionId) {
       send({ type: 'detach_view' });
     }
     clearSessionLoading();
@@ -1443,10 +1517,10 @@
 
     const disposition = getSessionCacheDisposition(sessionId);
     if (disposition === 'strong') {
-      showCachedSession(sessionId);
+      showCachedSession(sessionId, { attachView: true });
       return;
     }
-    if (disposition === 'weak' && showCachedSession(sessionId)) {
+    if (disposition === 'weak' && showCachedSession(sessionId, { attachView: false })) {
       beginSessionSwitch(sessionId, { blocking: false, force: true, label: options.label });
       return;
     }
@@ -1535,6 +1609,7 @@
 	  function normalizeCodexProfile(profile) {
 	    const normalized = {
 	      name: String(profile?.name || '').trim(),
+	      originalName: profile?.originalName ? String(profile.originalName).trim() : undefined,
 	      apiKey: String(profile?.apiKey || ''),
 	      apiBase: String(profile?.apiBase || '').trim(),
 	      model: String(profile?.model || '').trim(),
@@ -1633,10 +1708,11 @@
       copyBtn.className = 'code-copy-btn';
       copyBtn.textContent = 'Copy';
       copyBtn.addEventListener('click', () => {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
         navigator.clipboard.writeText(rawCode).then(() => {
           copyBtn.textContent = 'Copied!';
           setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
-        });
+        }).catch(() => {});
       });
       actions.appendChild(copyBtn);
 
@@ -1744,9 +1820,9 @@
 
   // --- Server Message Handler ---
   /**
-   * 服务端→客户端消息分发（30 个 case，无 default）。
+   * 服务端→客户端消息分发。
    *
-   * 职责混合：鉴权 / 会话同步 / 流式渲染 / 配置同步 / Goal 状态机。
+   * 职责：鉴权 / 会话同步 / 流式渲染 / 配置事件总线分发 / Goal 状态机。
    * 完整 type 清单与契约见 docs/PROTOCOL.md "服务端 → 客户端"。
    *
    * @param {object} msg - { type, ...payload }
@@ -1843,6 +1919,10 @@
       }
 
       case 'session_info':
+        // 丢弃乱序到达的旧切换请求响应（用户已切去另一个会话）
+        if (activeSessionLoad && activeSessionLoad.sessionId && msg.sessionId && activeSessionLoad.sessionId !== msg.sessionId) {
+          break;
+        }
         const snapshot = normalizeSessionSnapshot(msg);
         // 断线补齐前置判定：applySessionSnapshot 会改写 currentSessionId / isGenerating / pendingText，
         // 先按调用前状态捕获「本次快照是否保留流式」（条件与 applySessionSnapshot 内 preserveStreaming 同源）
@@ -1924,18 +2004,21 @@
         break;
 
       case 'text_delta':
+        if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) break;
         if (!isGenerating || !document.getElementById('streaming-msg')) startGenerating();
         pendingText += msg.text;
         scheduleRender();
         break;
 
       case 'tool_start':
+        if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) break;
         if (!isGenerating || !document.getElementById('streaming-msg')) startGenerating();
         activeToolCalls.set(msg.toolUseId, { name: msg.name, input: msg.input, kind: msg.kind || null, meta: msg.meta || null, done: false });
         appendToolCall(msg.toolUseId, msg.name, msg.input, false, msg.kind || null, msg.meta || null);
         break;
 
       case 'tool_end':
+        if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) break;
         if (activeToolCalls.has(msg.toolUseId)) {
           activeToolCalls.get(msg.toolUseId).done = true;
           if (msg.kind) activeToolCalls.get(msg.toolUseId).kind = msg.kind;
@@ -1946,10 +2029,7 @@
         break;
 
       case 'cost':
-        // v1.6.0 起顶栏不再显示美元费用，仅保留会话快照内部累计（totalCost，不展示）
-        if (currentSessionId && typeof msg.costUsd === 'number') {
-          updateCachedSession(currentSessionId, (snapshot) => { snapshot.totalCost = msg.costUsd; });
-        }
+        // v1.6.0 起顶栏不再显示美元费用，不做缓存克隆与 UI 渲染
         break;
 
       case 'usage':
@@ -1973,19 +2053,30 @@
         break;
 
       case 'done':
+        if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) {
+          // 其他会话的 done 不得覆写 currentSessionId，仅清其 goal 状态
+          const otherGoal = sessionGoalState.get(msg.sessionId);
+          if (otherGoal) {
+            otherGoal.active = false;
+            otherGoal.optimistic = false;
+          }
+          break;
+        }
         finishGenerating(msg.sessionId);
         break;
 
       case 'system_message': {
         if (msg.kind === 'goal_feedback') {
           // Close the current streaming bubble so feedback appears between turns,
-          // and let the next text_delta open a fresh assistant bubble.
-          flushRender();
+          // and reset pendingText/stream blocks so the next text_delta starts a clean fresh bubble.
+          flushRender(true);
           const streamingMsg = document.getElementById('streaming-msg');
           if (streamingMsg) {
             streamingMsg.removeAttribute('id');
             streamingMsg.querySelectorAll('.typing-indicator').forEach((el) => el.remove());
           }
+          pendingText = '';
+          resetStreamRenderState();
           const cleaned = (msg.message || '').replace(/^Stop hook feedback:\s*\n?/, '');
           appendSystemMessage(`◎ Goal · ${cleaned}`);
           if (currentSessionId) {
@@ -2021,24 +2112,28 @@
         }
         break;
 
-      case 'resume_generating':
+      case 'resume_generating': {
+        if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) break;
         // Server has an active process for this session — resume streaming
         setCurrentSessionRunningState(true);
-        if (!isGenerating || !document.getElementById('streaming-msg')) {
+        const alreadyStreaming = !!(isGenerating && document.getElementById('streaming-msg'));
+        if (!alreadyStreaming) {
           startGenerating();
         } else {
           sendBtn.hidden = true;
           abortBtn.hidden = false;
-          toolGroupCount = 0;
-          hasGrouped = false;
-          activeToolCalls.clear();
-          const toolsDiv = document.querySelector('#streaming-msg .msg-tools');
-          if (toolsDiv) toolsDiv.innerHTML = '';
         }
-        pendingText = msg.text || '';
-        flushRender();
-        if (msg.toolCalls && msg.toolCalls.length > 0) {
-          for (const tc of msg.toolCalls) {
+        // 防倒退：已渲染出更长内容时不倒退；内容未变化时避免无谓重排
+        const incomingText = typeof msg.text === 'string' ? msg.text : '';
+        if (!alreadyStreaming || incomingText.length > (pendingText || '').length) {
+          pendingText = incomingText;
+          flushRender();
+        }
+        // 工具调用列表增量补齐：仅当服务端列表为空且本地为空或需要重建时才清 DOM，避免重连闪屏
+        const incomingTools = Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
+        if (incomingTools.length > 0) {
+          for (const tc of incomingTools) {
+            const existed = activeToolCalls.has(tc.id) && !!document.getElementById(`tool-${tc.id}`);
             activeToolCalls.set(tc.id, {
               name: tc.name,
               input: tc.input,
@@ -2047,18 +2142,21 @@
               meta: tc.meta || null,
               done: tc.done,
             });
-            appendToolCall(tc.id, tc.name, tc.input, tc.done, tc.kind || null, tc.meta || null);
+            if (!existed) {
+              appendToolCall(tc.id, tc.name, tc.input, tc.done, tc.kind || null, tc.meta || null);
+            }
             if (tc.done && tc.result) {
               updateToolCall(tc.id, tc.result);
             }
           }
         }
         break;
+      }
 
       case 'error':
         appendError(msg.message);
         clearSessionLoading();
-        if (typeof _onAgySaveError === 'function') _onAgySaveError(msg.message);
+        wsBus.emit('error', msg.message);
         if (!isGenerating && currentSessionId) {
           setCurrentSessionRunningState(!!getSessionMeta(currentSessionId)?.isRunning);
         }
@@ -2071,7 +2169,7 @@
         break;
 
       case 'notify_config':
-        if (typeof _onNotifyConfig === 'function') _onNotifyConfig(msg.config);
+        wsBus.emit('notify_config', msg.config);
         // Update summary in parent settings panel if visible
         if (msg.config) {
           const provider = msg.config.provider || 'off';
@@ -2083,36 +2181,36 @@
         break;
 
       case 'notify_test_result':
-        if (typeof _onNotifyTestResult === 'function') _onNotifyTestResult(msg);
+        wsBus.emit('notify_test_result', msg);
         break;
 
       case 'model_config':
-        if (typeof _onModelConfig === 'function') _onModelConfig(msg.config);
+        wsBus.emit('model_config', msg.config);
         break;
 
       case 'codex_config':
         codexConfigCache = msg.config || null;
-        if (typeof _onCodexConfig === 'function') _onCodexConfig(msg.config);
+        wsBus.emit('codex_config', msg.config);
         break;
 
       case 'agy_config':
-        if (typeof _onAgyConfig === 'function') _onAgyConfig(msg.config);
+        wsBus.emit('agy_config', msg.config);
         break;
 
       case 'claude_local_config':
-        if (typeof _onClaudeLocalConfig === 'function') _onClaudeLocalConfig(msg);
+        wsBus.emit('claude_local_config', msg);
         break;
 
       case 'codex_local_config':
-        if (typeof _onCodexLocalConfig === 'function') _onCodexLocalConfig(msg);
+        wsBus.emit('codex_local_config', msg);
         break;
 
       case 'dev_config':
-        if (typeof _onDevConfig === 'function') _onDevConfig(msg.config);
+        wsBus.emit('dev_config', msg.config);
         break;
 
       case 'fetch_models_result':
-        if (typeof _onFetchModelsResult === 'function') _onFetchModelsResult(msg);
+        wsBus.emit('fetch_models_result', msg);
         break;
 
       case 'background_done':
@@ -2141,19 +2239,19 @@
         break;
 
       case 'native_sessions':
-        if (typeof _onNativeSessions === 'function') _onNativeSessions(msg.groups || []);
+        wsBus.emit('native_sessions', msg.groups || []);
         break;
 
       case 'codex_sessions':
-        if (typeof _onCodexSessions === 'function') _onCodexSessions(msg.sessions || []);
+        wsBus.emit('codex_sessions', msg.sessions || []);
         break;
 
       case 'cwd_suggestions':
-        if (typeof _onCwdSuggestions === 'function') _onCwdSuggestions(msg.paths || []);
+        wsBus.emit('cwd_suggestions', msg.paths || []);
         break;
 
       case 'update_info':
-        if (typeof window._ccOnUpdateInfo === 'function') window._ccOnUpdateInfo(msg);
+        wsBus.emit('update_info', msg);
         break;
     }
   }
@@ -2164,7 +2262,6 @@
     setCurrentSessionRunningState(true);
     pendingText = '';
     activeToolCalls.clear();
-    toolGroupCount = 0;
     hasGrouped = false;
     sendBtn.hidden = true;
     abortBtn.hidden = false;
@@ -2175,6 +2272,7 @@
 
     const msgEl = createMsgElement('assistant', '');
     msgEl.id = 'streaming-msg';
+    resetStreamRenderState();
     // 流式消息 bubble 拆为 .msg-text 和 .msg-tools 两个子容器
     const bubble = msgEl.querySelector('.msg-bubble');
     bubble.innerHTML = '';
@@ -2196,7 +2294,8 @@
     setCurrentSessionRunningState(false);
     msgInput.focus();
 
-    if (pendingText) flushRender();
+    if (pendingText) flushRender(true);
+    resetStreamRenderState();
 
     const typing = document.querySelector('.typing-indicator');
     if (typing) typing.remove();
@@ -2206,26 +2305,7 @@
       // 若本轮出现过父目录，把末尾散落的 .tool-call 也一并收入同一父节点
       if (hasGrouped) {
         const toolsDiv = streamEl.querySelector('.msg-tools');
-        if (toolsDiv) {
-          const loose = Array.from(toolsDiv.children).filter(c => c.classList.contains('tool-call'));
-          if (loose.length > 0) {
-            let group = toolsDiv.querySelector(':scope > .tool-group');
-            if (!group) {
-              group = document.createElement('details');
-              group.className = 'tool-group';
-              const gs = document.createElement('summary');
-              gs.className = 'tool-group-summary';
-              group.appendChild(gs);
-              const inner = document.createElement('div');
-              inner.className = 'tool-group-inner';
-              group.appendChild(inner);
-              toolsDiv.insertBefore(group, toolsDiv.firstChild);
-            }
-            const inner = group.querySelector('.tool-group-inner');
-            loose.forEach(c => inner.appendChild(c));
-            _refreshGroupSummary(group);
-          }
-        }
+        if (toolsDiv) foldToolCallsInContainer(toolsDiv, { flushAll: true });
       }
       streamEl.removeAttribute('id');
     }
@@ -2233,7 +2313,6 @@
     if (sessionId) currentSessionId = sessionId;
     pendingText = '';
     activeToolCalls.clear();
-    toolGroupCount = 0;
     hasGrouped = false;
     // /goal: process exited, mark goal inactive (B+); done is authoritative — clear optimism too
     const goalSid = sessionId || currentSessionId;
@@ -2254,14 +2333,90 @@
     }, RENDER_DEBOUNCE);
   }
 
-  // 不变量：操作 #streaming-msg 元素渲染流式输出，无元素时立即返回。
-  function flushRender() {
+  // 增量分块流式渲染：按 marked.lexer 顶层 block 切分，已闭合的前置块复用已有 DOM 节点
+  // （避免每 100ms 整段 innerHTML 重建导致 O(N²) 卡顿、选中文本丢失与 HTML 预览 iframe 重置）。
+  // 每次流式刷新仅重新渲染“未闭合/变更”的末尾块；DOMPurify sanitize 仍覆盖每一个渲染块。
+  let streamRenderedBlocks = []; // [{ raw, el }]
+
+  function resetStreamRenderState() {
+    streamRenderedBlocks = [];
+  }
+
+  function flushRender(forceFinal = false) {
     const streamEl = document.getElementById('streaming-msg');
     if (!streamEl) return;
     const bubble = streamEl.querySelector('.msg-bubble');
     if (!bubble) return;
     let textDiv = bubble.querySelector('.msg-text');
     if (!textDiv) { textDiv = bubble; }
+
+    if (!pendingText) {
+      resetStreamRenderState();
+      textDiv.innerHTML = '<div class="typing-indicator"><span></span><span></span><span></span></div>';
+      scrollToBottom();
+      return;
+    }
+
+    // 若 marked.lexer 可用且 DOMPurify 可用，启用顶层块增量复用；否则退回整块 renderMarkdown（仍 fail-closed）
+    if (typeof marked !== 'undefined' && typeof marked.lexer === 'function' && typeof DOMPurify !== 'undefined') {
+      try {
+        const tokens = marked.lexer(pendingText);
+        // 若包含引用式链接定义（[id]: url），跨块独立解析会丢失 links 上下文，直接退回整段渲染
+        if (tokens.links && Object.keys(tokens.links).length > 0) {
+          resetStreamRenderState();
+          textDiv.innerHTML = renderMarkdown(pendingText);
+          decorateCodeBlocks(textDiv);
+          scrollToBottom();
+          return;
+        }
+        // 合并连续 space token，构造稳定的块 raw 列表
+        const blocks = [];
+        for (const tok of tokens) {
+          if (tok.type === 'space' && blocks.length > 0) {
+            blocks[blocks.length - 1] += tok.raw;
+          } else if (tok.raw) {
+            blocks.push(tok.raw);
+          }
+        }
+        // 移除初始 typing-indicator 占位
+        const typing = textDiv.querySelector(':scope > .typing-indicator');
+        if (typing) typing.remove();
+
+        // 计算公共前缀（保留已闭合且内容未变的前置块 DOM；最后一个块在非 forceFinal 时总是重算）
+        const reusableLimit = forceFinal ? blocks.length : Math.max(0, blocks.length - 1);
+        let common = 0;
+        while (
+          common < reusableLimit
+          && common < streamRenderedBlocks.length
+          && streamRenderedBlocks[common].raw === blocks[common]
+          && streamRenderedBlocks[common].el.parentNode === textDiv
+        ) {
+          common++;
+        }
+
+        // 移除公共前缀之后失效的旧块节点
+        while (streamRenderedBlocks.length > common) {
+          const popped = streamRenderedBlocks.pop();
+          if (popped?.el?.parentNode === textDiv) popped.el.remove();
+        }
+
+        // 追加新块 / 重绘末尾活跃块
+        for (let i = common; i < blocks.length; i++) {
+          const raw = blocks[i];
+          const blockEl = document.createElement('div');
+          blockEl.className = 'md-stream-block';
+          blockEl.innerHTML = renderMarkdown(raw);
+          decorateCodeBlocks(blockEl);
+          textDiv.appendChild(blockEl);
+          streamRenderedBlocks.push({ raw, el: blockEl });
+        }
+        scrollToBottom();
+        return;
+      } catch {
+        resetStreamRenderState();
+      }
+    }
+
     textDiv.innerHTML = renderMarkdown(pendingText);
     decorateCodeBlocks(textDiv);
     scrollToBottom();
@@ -2427,47 +2582,63 @@
     return section;
   }
 
-	  function buildMsgElement(m) {
-	    const el = createMsgElement(m.role, m.content, m.attachments || []);
-	    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-	      const bubble = el.querySelector('.msg-bubble');
-	      const FOLD_AT = 3;
-	      let grouped = false;
-	      for (const tc of m.toolCalls) {
-	        const details = createToolCallElement(tc.id || `saved-${Math.random().toString(36).slice(2)}`, tc, true);
+  // 统一工具调用折叠逻辑：在 container 内维护唯一 .tool-group 父节点。
+  // - flushAll=false：当散落 .tool-call 达到 foldAt 个时，把散落项收进 .tool-group（返回是否已创建/使用父节点）
+  // - flushAll=true：把剩余散落 .tool-call 全部收尾移入唯一 .tool-group
+  function foldToolCallsInContainer(container, { foldAt = 3, flushAll = false } = {}) {
+    if (!container) return false;
+    const loose = [];
+    for (let i = 0; i < container.children.length; i++) {
+      const child = container.children[i];
+      if (child.classList.contains('tool-call')) loose.push(child);
+    }
+    if (loose.length === 0) return !!container.querySelector(':scope > .tool-group');
+    if (!flushAll && loose.length < foldAt) return !!container.querySelector(':scope > .tool-group');
 
-	        // 散落的 .tool-call 达到 FOLD_AT 个时，移入唯一 .tool-group
-        const loose = Array.from(bubble.children).filter(c => c.classList.contains('tool-call'));
-        if (loose.length >= FOLD_AT) {
-          let group = bubble.querySelector(':scope > .tool-group');
-          if (!group) {
-            group = document.createElement('details');
-            group.className = 'tool-group';
-            const gs = document.createElement('summary');
-            gs.className = 'tool-group-summary';
-            group.appendChild(gs);
-            const inner = document.createElement('div');
-            inner.className = 'tool-group-inner';
-            group.appendChild(inner);
-            bubble.insertBefore(group, bubble.firstChild);
-            grouped = true;
-          }
-          const inner = group.querySelector('.tool-group-inner');
-          loose.forEach(c => inner.appendChild(c));
-          _refreshGroupSummary(group);
+    let group = container.querySelector(':scope > .tool-group');
+    if (!group) {
+      group = document.createElement('details');
+      group.className = 'tool-group';
+      const gs = document.createElement('summary');
+      gs.className = 'tool-group-summary';
+      group.appendChild(gs);
+      const inner = document.createElement('div');
+      inner.className = 'tool-group-inner';
+      group.appendChild(inner);
+      container.insertBefore(group, container.firstChild);
+    }
+    const inner = group.querySelector('.tool-group-inner');
+    for (const node of loose) inner.appendChild(node);
+    _refreshGroupSummary(group);
+    return true;
+  }
+
+  function buildMsgElement(m) {
+    const el = createMsgElement(m.role, m.content, m.attachments || []);
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      const bubble = el.querySelector('.msg-bubble');
+      const FOLD_AT = 3;
+      const shouldGroup = m.toolCalls.length > FOLD_AT;
+      if (shouldGroup) {
+        // 历史消息数量已知且超过阈值，直接一次性归入唯一 .tool-group，O(K) 避免循环内 O(K²) DOM 扫描
+        const frag = document.createDocumentFragment();
+        for (const tc of m.toolCalls) {
+          frag.appendChild(createToolCallElement(tc.id || `saved-${Math.random().toString(36).slice(2)}`, tc, true));
         }
-        bubble.appendChild(details);
-      }
-      // 结束时若出现过父目录，收尾散落项
-      if (grouped) {
-        const loose = Array.from(bubble.children).filter(c => c.classList.contains('tool-call'));
-        if (loose.length > 0) {
-          const group = bubble.querySelector(':scope > .tool-group');
-          if (group) {
-            const inner = group.querySelector('.tool-group-inner');
-            loose.forEach(c => inner.appendChild(c));
-            _refreshGroupSummary(group);
-          }
+        const group = document.createElement('details');
+        group.className = 'tool-group';
+        const gs = document.createElement('summary');
+        gs.className = 'tool-group-summary';
+        group.appendChild(gs);
+        const inner = document.createElement('div');
+        inner.className = 'tool-group-inner';
+        inner.appendChild(frag);
+        group.appendChild(inner);
+        bubble.insertBefore(group, bubble.firstChild);
+        _refreshGroupSummary(group);
+      } else {
+        for (const tc of m.toolCalls) {
+          bubble.appendChild(createToolCallElement(tc.id || `saved-${Math.random().toString(36).slice(2)}`, tc, true));
         }
       }
     }
@@ -2803,26 +2974,8 @@
 
     // 折叠策略：只维护唯一一个 .tool-group 父节点
     // 散落的 .tool-call 直接子节点达到3个时，将它们全部移入父节点；之后继续散落，再达3个再移入
-    const FOLD_AT = 3;
-    const looseBefore = Array.from(toolsDiv.children).filter(c => c.classList.contains('tool-call'));
-    if (looseBefore.length >= FOLD_AT) {
-      // 确保存在唯一的 .tool-group
-      let group = toolsDiv.querySelector(':scope > .tool-group');
-      if (!group) {
-        group = document.createElement('details');
-        group.className = 'tool-group';
-        const gs = document.createElement('summary');
-        gs.className = 'tool-group-summary';
-        group.appendChild(gs);
-        const inner = document.createElement('div');
-        inner.className = 'tool-group-inner';
-        group.appendChild(inner);
-        toolsDiv.insertBefore(group, toolsDiv.firstChild);
-        hasGrouped = true;
-      }
-      const inner = group.querySelector('.tool-group-inner');
-      looseBefore.forEach(c => inner.appendChild(c));
-      _refreshGroupSummary(group);
+    if (foldToolCallsInContainer(toolsDiv, { foldAt: 3, flushAll: false })) {
+      hasGrouped = true;
     }
     toolsDiv.appendChild(details);
     scrollToBottom();
@@ -3403,7 +3556,7 @@
     if (sidebar.classList.contains('open')) return false;
     if (sessionLoadingOverlay && !sessionLoadingOverlay.hidden) return false;
     if (!chatMain || !target || !chatMain.contains(target)) return false;
-    if (!app.hidden && target && target.closest('input, textarea, select, button, .modal-panel, .settings-panel, .option-picker, .cmd-menu')) {
+    if (!app.hidden && target && target.closest('input, textarea, select, button, pre, table, .code-block-wrapper, .modal-panel, .settings-panel, .option-picker, .cmd-menu')) {
       return false;
     }
     return true;
@@ -4001,17 +4154,7 @@
   }
 
   // --- Settings Panel ---
-  let _onNotifyConfig = null;
-  let _onNotifyTestResult = null;
-  let _onModelConfig = null;
-  let _onCodexConfig = null;
-  let _onAgyConfig = null;
-  let _onAgySaveError = null;
-  let _onFetchModelsResult = null;
-  let _onCodexSessions = null;
-  let _onClaudeLocalConfig = null;
-  let _onCodexLocalConfig = null;
-  let _onDevConfig = null;
+  let _settingsUnsubs = [];
 
   const settingsBtn = $('#settings-btn');
 
@@ -4251,7 +4394,11 @@
     newPwIn.addEventListener('input', checkPw);
     confirmPwIn.addEventListener('input', checkPw);
 
-    const closePwModal = () => { document.body.removeChild(pwOverlay); };
+    let offPwChanged = null;
+    const closePwModal = () => {
+      if (offPwChanged) { offPwChanged(); offPwChanged = null; }
+      if (pwOverlay.parentNode) document.body.removeChild(pwOverlay);
+    };
     pwModal.querySelector('#pw-modal-close').addEventListener('click', closePwModal);
     pwOverlay.addEventListener('click', (e) => { if (e.target === pwOverlay) closePwModal(); });
 
@@ -4267,7 +4414,9 @@
       submitBtn.disabled = true;
       status.textContent = '正在修改...';
       status.className = 'settings-status';
-      _onPasswordChanged = (result) => {
+      if (offPwChanged) offPwChanged();
+      offPwChanged = wsBus.once('password_changed', (result) => {
+        offPwChanged = null;
         if (result.success) {
           status.textContent = result.message || '密码修改成功';
           status.className = 'settings-status success';
@@ -4277,7 +4426,7 @@
           status.className = 'settings-status error';
           submitBtn.disabled = false;
         }
-      };
+      });
       send({ type: 'change_password', currentPassword: currentPw, newPassword: newPw });
     });
 
@@ -4285,6 +4434,7 @@
   }
 
   function showSettingsPanel() {
+    if (document.getElementById('settings-overlay')) return;
     send({ type: 'get_model_config' });
     send({ type: 'get_codex_config' });
     send({ type: 'get_agy_config' });
@@ -4383,7 +4533,7 @@
     function renderClaudeConfigArea() {
       const isLocal = modelActiveTemplate === '';
       const tplOptions = modelEditingTemplates.map(t =>
-        `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)}</option>`
+        `<option value="${escapeHtml(t.name)}"${t.name === modelActiveTemplate ? ' selected' : ''}>${escapeHtml(t.name)}</option>`
       ).join('');
 
       if (isLocal) {
@@ -4409,14 +4559,8 @@
         `;
         panel.querySelector('#claude-tpl-select').addEventListener('change', (e) => {
           if (e.target.value === '__new__') {
-            // 对齐 Codex Profile：跳过浏览器原生 prompt，默认命名直接打开编辑模态框（首字段即模板名称，可改）
-            let n = 1;
-            while (modelEditingTemplates.find(t => t.name === `模板${n}`)) n++;
-            const newName = `模板${n}`;
-            modelEditingTemplates.push({ name: newName, apiKey: '', apiBase: '', defaultModel: '', opusModel: '', sonnetModel: '', haikuModel: '' });
-            modelActiveTemplate = newName;
-            renderClaudeConfigArea();
-            openTplEditModal();
+            e.target.value = '__local__';
+            openTplEditModal(null);
           } else {
             modelActiveTemplate = e.target.value;
             renderClaudeConfigArea();
@@ -4450,14 +4594,8 @@
 
       panel.querySelector('#claude-tpl-select').addEventListener('change', (e) => {
         if (e.target.value === '__new__') {
-          // 对齐 Codex Profile：跳过浏览器原生 prompt，默认命名直接打开编辑模态框（首字段即模板名称，可改）
-          let n = 1;
-          while (modelEditingTemplates.find(t => t.name === `模板${n}`)) n++;
-          const newName = `模板${n}`;
-          modelEditingTemplates.push({ name: newName, apiKey: '', apiBase: '', defaultModel: '', opusModel: '', sonnetModel: '', haikuModel: '' });
-          modelActiveTemplate = newName;
-          renderClaudeConfigArea();
-          openTplEditModal();
+          e.target.value = modelActiveTemplate || '__local__';
+          openTplEditModal(null);
         } else if (e.target.value === '__local__') {
           modelActiveTemplate = '';
           renderClaudeConfigArea();
@@ -4466,7 +4604,7 @@
           renderClaudeConfigArea();
         }
       });
-      panel.querySelector('#model-tpl-edit').addEventListener('click', () => openTplEditModal());
+      panel.querySelector('#model-tpl-edit').addEventListener('click', () => openTplEditModal(modelActiveTemplate));
       const delBtn = panel.querySelector('#model-tpl-del');
       if (delBtn) {
         delBtn.addEventListener('click', () => {
@@ -4479,9 +4617,16 @@
       }
     }
 
-    function openTplEditModal() {
-      const tpl = modelEditingTemplates.find(t => t.name === modelActiveTemplate);
-      if (!tpl) return;
+    function openTplEditModal(tplName = modelActiveTemplate) {
+      const existingTpl = tplName ? modelEditingTemplates.find(t => t.name === tplName) : null;
+      const isCreate = !existingTpl;
+      let defaultName = '';
+      if (isCreate) {
+        let n = 1;
+        while (modelEditingTemplates.find(t => t.name === `模板${n}`)) n++;
+        defaultName = `模板${n}`;
+      }
+      const tpl = existingTpl || { name: defaultName, apiKey: '', apiBase: '', defaultModel: '', opusModel: '', sonnetModel: '', haikuModel: '' };
       const modalOverlay = document.createElement('div');
       modalOverlay.className = 'settings-overlay';
       modalOverlay.style.zIndex = '10001';
@@ -4490,7 +4635,7 @@
       modal.style.maxWidth = '460px';
       modal.innerHTML = `
         <div class="settings-header">
-          <h3>编辑模板: ${escapeHtml(tpl.name)}</h3>
+          <h3>${isCreate ? '新建模板' : `编辑模板: ${escapeHtml(tpl.name)}`}</h3>
           <button class="settings-close" id="tpl-modal-close">&times;</button>
         </div>
         <div class="settings-field">
@@ -4563,8 +4708,9 @@
         fetchBtn.disabled = true;
         fetchStatus.textContent = '正在获取...';
         fetchStatus.style.color = 'var(--text-secondary)';
-        _onFetchModelsResult = (result) => {
-          _onFetchModelsResult = null;
+        let offFetch = null;
+        offFetch = wsBus.once('fetch_models_result', (result) => {
+          offFetch = null;
           fetchBtn.disabled = false;
           if (result.success) {
             datalist.innerHTML = result.models.map(m => `<option value="${escapeHtml(m)}">`).join('');
@@ -4574,28 +4720,39 @@
             fetchStatus.textContent = result.message || '获取失败';
             fetchStatus.style.color = 'var(--text-error, #e85d5d)';
           }
-        };
+        });
+        modal._offFetch = () => { if (offFetch) { offFetch(); offFetch = null; } };
         send({ type: 'fetch_models', apiBase, apiKey, modelsEndpoint: modelsEndpoint || undefined, templateName: tpl.name });
       });
       const closeModal = () => {
-        _onFetchModelsResult = null;
-        document.body.removeChild(modalOverlay);
+        if (modal._offFetch) modal._offFetch();
+        if (modalOverlay.parentNode) document.body.removeChild(modalOverlay);
       };
       modal.querySelector('#tpl-modal-close').addEventListener('click', closeModal);
       modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) closeModal(); });
       modal.querySelector('#tpl-ed-ok').addEventListener('click', () => {
         const newName = modal.querySelector('#tpl-ed-name').value.trim();
-        if (newName && newName !== tpl.name) {
-          if (modelEditingTemplates.find(t => t.name === newName && t !== tpl)) { alert('模板名称已存在'); return; }
-          tpl.name = newName;
-          modelActiveTemplate = newName;
+        if (!newName) { alert('请填写模板名称'); return; }
+        if (modelEditingTemplates.find(t => t.name === newName && t !== existingTpl)) {
+          alert('模板名称已存在');
+          return;
         }
-        tpl.apiKey = modal.querySelector('#tpl-ed-apikey').value.trim();
-        tpl.apiBase = modal.querySelector('#tpl-ed-apibase').value.trim();
-        tpl.defaultModel = modal.querySelector('#tpl-ed-default').value.trim();
-        tpl.opusModel = modal.querySelector('#tpl-ed-opus').value.trim();
-        tpl.sonnetModel = modal.querySelector('#tpl-ed-sonnet').value.trim();
-        tpl.haikuModel = modal.querySelector('#tpl-ed-haiku').value.trim();
+        const nextRecord = {
+          name: newName,
+          originalName: existingTpl ? (existingTpl.originalName || existingTpl.name) : undefined,
+          apiKey: modal.querySelector('#tpl-ed-apikey').value.trim(),
+          apiBase: modal.querySelector('#tpl-ed-apibase').value.trim(),
+          defaultModel: modal.querySelector('#tpl-ed-default').value.trim(),
+          opusModel: modal.querySelector('#tpl-ed-opus').value.trim(),
+          sonnetModel: modal.querySelector('#tpl-ed-sonnet').value.trim(),
+          haikuModel: modal.querySelector('#tpl-ed-haiku').value.trim(),
+        };
+        if (existingTpl) {
+          Object.assign(existingTpl, nextRecord);
+        } else {
+          modelEditingTemplates.push(nextRecord);
+        }
+        modelActiveTemplate = newName;
         closeModal();
         renderClaudeConfigArea();
       });
@@ -4616,7 +4773,7 @@
         <div class="settings-inline-note">
           选中"本地配置"时，Agent 直接使用本机原生配置文件中的 API 信息，不会覆盖或修改本机配置。
           <br><br>
-          <strong>• Claude：</strong>切换到自定义模板时，本机 ~/.claude/settings.json 中的 API 配置会被替换为模板值。再次切回"本地配置"时，可一键恢复之前保存的快照到 settings.json。
+          <strong>• Claude：</strong>自定义模板通过独立 <code>--settings</code> 配置文件注入，不会覆盖或修改本机 <code>~/.claude/settings.json</code>，切回"本地配置"即自动恢复本机直通（旧版保存的快照仍可按需一键恢复）。
           <br><br>
           <strong>• Codex：</strong>自定义模板不会修改本机 ~/.codex/，切回"本地配置"时自动恢复本机直通，无需恢复操作。
         </div>
@@ -4632,7 +4789,13 @@
       modal.querySelector('#claude-info-ok').addEventListener('click', closeModal);
     }
 
+    let modelSavePending = false;
     modelSaveBtn.addEventListener('click', () => {
+      if (!isWsConnected()) {
+        showConnBanner();
+        showModelStatus('连接已断开，未能保存', 'error');
+        return;
+      }
       const isLocal = modelActiveTemplate === '';
       const config = {
         mode: isLocal ? 'local' : 'custom',
@@ -4640,67 +4803,73 @@
         templates: modelEditingTemplates,
         localSnapshot: modelCurrentConfig?.localSnapshot || {},
       };
+      modelSavePending = true;
+      showModelStatus('保存中…', '');
       send({ type: 'save_model_config', config });
-      showModelStatus('已保存', 'success');
     });
 
-    _onModelConfig = (config) => {
-      modelCurrentConfig = config;
-      modelEditingTemplates = (config.templates || []).map(t => Object.assign({}, t));
-      if (config.mode === 'local') {
-        modelActiveTemplate = '';
-      } else {
-        modelActiveTemplate = config.activeTemplate || (modelEditingTemplates[0]?.name || '');
-      }
-      renderClaudeConfigArea();
-    };
-
-    _onClaudeLocalConfig = (msg) => {
-      const config = msg.config || {};
-      const hasData = config.apiKey || config.apiBase;
-      const modalOverlay = document.createElement('div');
-      modalOverlay.className = 'settings-overlay';
-      modalOverlay.style.zIndex = '10001';
-      const modal = document.createElement('div');
-      modal.className = 'settings-panel';
-      modal.style.maxWidth = '460px';
-      const fields = [
-        ['API Key', config.apiKey || '(空)'],
-        ['API Base URL', config.apiBase || '(空)'],
-        ['默认模型', config.defaultModel || '(空)'],
-        ['Opus 模型', config.opusModel || '(空)'],
-        ['Sonnet 模型', config.sonnetModel || '(空)'],
-        ['Haiku 模型', config.haikuModel || '(空)'],
-      ];
-      modal.innerHTML = `
-        <div class="settings-header">
-          <h3>当前 Claude 本地配置</h3>
-          <button class="settings-close" id="read-local-close">&times;</button>
-        </div>
-        ${msg.sourceFound ? '' : '<div class="settings-inline-note" style="color:var(--text-warning, #e8a838)">未找到 ~/.claude/settings.json，以下为空值。</div>'}
-        ${fields.map(([label, val]) => `
-          <div class="settings-field">
-            <label>${label}</label>
-            <div style="font-size:0.9em;word-break:break-all;color:var(--text-secondary)">${escapeHtml(val)}</div>
+    _settingsUnsubs.push(
+      wsBus.on('model_config', (config) => {
+        modelCurrentConfig = config;
+        modelEditingTemplates = (config.templates || []).map(t => Object.assign({}, t));
+        if (config.mode === 'local') {
+          modelActiveTemplate = '';
+        } else {
+          modelActiveTemplate = config.activeTemplate || (modelEditingTemplates[0]?.name || '');
+        }
+        renderClaudeConfigArea();
+        if (modelSavePending) {
+          modelSavePending = false;
+          showModelStatus('已保存', 'success');
+        }
+      }),
+      wsBus.on('claude_local_config', (msg) => {
+        const config = msg.config || {};
+        const hasData = config.apiKey || config.apiBase;
+        const modalOverlay = document.createElement('div');
+        modalOverlay.className = 'settings-overlay';
+        modalOverlay.style.zIndex = '10001';
+        const modal = document.createElement('div');
+        modal.className = 'settings-panel';
+        modal.style.maxWidth = '460px';
+        const fields = [
+          ['API Key', config.apiKey || '(空)'],
+          ['API Base URL', config.apiBase || '(空)'],
+          ['默认模型', config.defaultModel || '(空)'],
+          ['Opus 模型', config.opusModel || '(空)'],
+          ['Sonnet 模型', config.sonnetModel || '(空)'],
+          ['Haiku 模型', config.haikuModel || '(空)'],
+        ];
+        modal.innerHTML = `
+          <div class="settings-header">
+            <h3>当前 Claude 本地配置</h3>
+            <button class="settings-close" id="read-local-close">&times;</button>
           </div>
-        `).join('')}
-        ${hasData ? '<div class="settings-actions"><button class="btn-save" id="save-snapshot-btn">保存为快照</button></div>' : ''}
-        <div class="settings-actions"><button class="btn-save" id="read-local-ok">关闭</button></div>
-      `;
-      modalOverlay.appendChild(modal);
-      document.body.appendChild(modalOverlay);
-      const closeModal = () => document.body.removeChild(modalOverlay);
-      modal.querySelector('#read-local-close').addEventListener('click', closeModal);
-      modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) closeModal(); });
-      modal.querySelector('#read-local-ok').addEventListener('click', closeModal);
-      const saveBtn = modal.querySelector('#save-snapshot-btn');
-      if (saveBtn) {
-        saveBtn.addEventListener('click', () => {
-          send({ type: 'save_local_snapshot', snapshot: config });
-          closeModal();
-        });
-      }
-    };
+          ${msg.sourceFound ? '' : '<div class="settings-inline-note" style="color:var(--text-warning, #e8a838)">未找到 ~/.claude/settings.json，以下为空值。</div>'}
+          ${fields.map(([label, val]) => `
+            <div class="settings-field">
+              <label>${label}</label>
+              <div style="font-size:0.9em;word-break:break-all;color:var(--text-secondary)">${escapeHtml(val)}</div>
+            </div>
+          `).join('')}
+          ${hasData ? '<div class="settings-actions"><button class="btn-save" id="save-snapshot-btn">保存为快照</button></div>' : ''}
+          <div class="settings-actions"><button class="btn-save" id="read-local-ok">关闭</button></div>
+        `;
+        modalOverlay.appendChild(modal);
+        document.body.appendChild(modalOverlay);
+        const closeModal = () => document.body.removeChild(modalOverlay);
+        modal.querySelector('#read-local-close').addEventListener('click', closeModal);
+        modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) closeModal(); });
+        modal.querySelector('#read-local-ok').addEventListener('click', closeModal);
+        const saveBtn = modal.querySelector('#save-snapshot-btn');
+        if (saveBtn) {
+          saveBtn.addEventListener('click', () => {
+            send({ type: 'save_local_snapshot' });
+            closeModal();
+          });
+        }
+      }),
+    );
 
     // === Codex Config UI ===
     const codexConfigArea = panel.querySelector('#codex-config-area');
@@ -4742,6 +4911,7 @@
         `;
         panel.querySelector('#codex-profile-select').addEventListener('change', (e) => {
           if (e.target.value === '__new__') {
+            e.target.value = '__local__';
             openCodexProfileModal();
           } else if (e.target.value === '__local__') {
             codexActiveProfile = '';
@@ -4783,6 +4953,7 @@
 
       panel.querySelector('#codex-profile-select').addEventListener('change', (e) => {
         if (e.target.value === '__new__') {
+          e.target.value = codexActiveProfile || '__local__';
           openCodexProfileModal();
         } else if (e.target.value === '__local__') {
           codexActiveProfile = '';
@@ -4888,8 +5059,9 @@
         fetchBtn.disabled = true;
         fetchStatus.textContent = '正在获取...';
         fetchStatus.style.color = 'var(--text-secondary)';
-        _onFetchModelsResult = (result) => {
-          _onFetchModelsResult = null;
+        let offFetch = null;
+        offFetch = wsBus.once('fetch_models_result', (result) => {
+          offFetch = null;
           fetchBtn.disabled = false;
           if (result.success) {
             datalist.innerHTML = result.models.map((m) => `<option value="${escapeHtml(m)}">`).join('');
@@ -4909,7 +5081,8 @@
             fetchStatus.textContent = result.message || '获取失败';
             fetchStatus.style.color = 'var(--text-error, #e85d5d)';
           }
-        };
+        });
+        modal._offFetch = () => { if (offFetch) { offFetch(); offFetch = null; } };
         send({
           type: 'fetch_models',
           apiBase,
@@ -4919,8 +5092,8 @@
         });
       });
       const closeModal = () => {
-        _onFetchModelsResult = null;
-        document.body.removeChild(modalOverlay);
+        if (modal._offFetch) modal._offFetch();
+        if (modalOverlay.parentNode) document.body.removeChild(modalOverlay);
       };
       modal.querySelector('#codex-profile-modal-close').addEventListener('click', closeModal);
       modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) closeModal(); });
@@ -4939,6 +5112,7 @@
         const existing = codexEditingProfiles.find((profile) => profile.name === name);
         if (existing && existing !== current) { alert('Profile 名称已存在'); return; }
         if (current) {
+          current.originalName = current.originalName || current.name;
           current.name = name;
           current.apiKey = apiKey;
           current.apiBase = apiBase;
@@ -4953,18 +5127,30 @@
       });
     }
 
-    _onCodexConfig = (config) => {
-      currentCodexConfig = config || {};
-      codexEditingProfiles = (currentCodexConfig.profiles || []).map((profile) => normalizeCodexProfile(profile));
-      if (currentCodexConfig.mode === 'local') {
-        codexActiveProfile = '';
-      } else {
-        codexActiveProfile = currentCodexConfig.activeProfile || (codexEditingProfiles[0]?.name || '');
-      }
-      renderCodexConfigArea();
-    };
+    let codexSavePending = false;
+    _settingsUnsubs.push(
+      wsBus.on('codex_config', (config) => {
+        currentCodexConfig = config || {};
+        codexEditingProfiles = (currentCodexConfig.profiles || []).map((profile) => normalizeCodexProfile(profile));
+        if (currentCodexConfig.mode === 'local') {
+          codexActiveProfile = '';
+        } else {
+          codexActiveProfile = currentCodexConfig.activeProfile || (codexEditingProfiles[0]?.name || '');
+        }
+        renderCodexConfigArea();
+        if (codexSavePending) {
+          codexSavePending = false;
+          showCodexStatus('已保存', 'success');
+        }
+      }),
+    );
 
     codexSaveBtn.addEventListener('click', () => {
+      if (!isWsConnected()) {
+        showConnBanner();
+        showCodexStatus('连接已断开，未能保存', 'error');
+        return;
+      }
       const isLocal = codexActiveProfile === '';
       if (!isLocal && codexEditingProfiles.length === 0) {
         showCodexStatus('自定义模式至少需要一个 Codex Profile', 'error');
@@ -4977,8 +5163,9 @@
         enableSearch: false,
         localSnapshot: currentCodexConfig?.localSnapshot || {},
       };
+      codexSavePending = true;
+      showCodexStatus('保存中…', '');
       send({ type: 'save_codex_config', config });
-      showCodexStatus('已保存', 'success');
     });
 
     // === Antigravity(agy) Config UI ===
@@ -5144,29 +5331,80 @@
       });
     }
 
-    _onAgyConfig = (config) => {
-      const cfg = config || {};
-      agyEditingTemplates = (cfg.templates || []).map((tpl) => ({
-        name: tpl.name || '',
-        apiKey: tpl.apiKey || '',
-        apiBase: tpl.apiBase || '',
-        defaultModel: tpl.defaultModel || '',
-      }));
-      agyActiveTemplate = cfg.activeTemplate || (agyEditingTemplates[0]?.name || '');
-      renderAgyConfigArea();
-      if (agySavePending) {
-        agySavePending = false;
-        showAgyStatus('已保存', 'success');
-      }
-    };
-
-    _onAgySaveError = (errMsg) => {
-      if (!agySavePending) return;
-      agySavePending = false;
-      showAgyStatus(errMsg || '保存失败', 'error');
-    };
+    _settingsUnsubs.push(
+      wsBus.on('agy_config', (config) => {
+        const cfg = config || {};
+        agyEditingTemplates = (cfg.templates || []).map((tpl) => ({
+          name: tpl.name || '',
+          apiKey: tpl.apiKey || '',
+          apiBase: tpl.apiBase || '',
+          defaultModel: tpl.defaultModel || '',
+        }));
+        agyActiveTemplate = cfg.activeTemplate || (agyEditingTemplates[0]?.name || '');
+        renderAgyConfigArea();
+        if (agySavePending) {
+          agySavePending = false;
+          showAgyStatus('已保存', 'success');
+        }
+      }),
+      wsBus.on('error', (errMsg) => {
+        const msg = errMsg || '保存失败';
+        if (modelSavePending) {
+          modelSavePending = false;
+          showModelStatus(msg, 'error');
+        }
+        if (codexSavePending) {
+          codexSavePending = false;
+          showCodexStatus(msg, 'error');
+        }
+        if (agySavePending) {
+          agySavePending = false;
+          showAgyStatus(msg, 'error');
+        }
+      }),
+      wsBus.on('codex_local_config', (msg) => {
+        const config = msg.config || {};
+        const modalOverlay = document.createElement('div');
+        modalOverlay.className = 'settings-overlay';
+        modalOverlay.style.zIndex = '10001';
+        const modal = document.createElement('div');
+        modal.className = 'settings-panel';
+        modal.style.maxWidth = '460px';
+        const fields = [
+          ['API Key', config.apiKey || '(空)'],
+          ['API Base URL', config.apiBase || '(空)'],
+          ['模型', config.model || '(空)'],
+        ];
+        modal.innerHTML = `
+          <div class="settings-header">
+            <h3>当前 Codex 本地配置</h3>
+            <button class="settings-close" id="read-codex-local-close">&times;</button>
+          </div>
+          ${msg.warning ? `<div class="settings-inline-note" style="color:var(--text-warning, #e8a838)">${escapeHtml(msg.warning)}</div>` : ''}
+          ${!msg.sourceFound ? '<div class="settings-inline-note" style="color:var(--text-warning, #e8a838)">未找到 ~/.codex/ 配置文件。</div>' : ''}
+          ${fields.map(([label, val]) => `
+            <div class="settings-field">
+              <label>${label}</label>
+              <div style="font-size:0.9em;word-break:break-all;color:var(--text-secondary)">${escapeHtml(val)}</div>
+            </div>
+          `).join('')}
+          <div class="settings-actions"><button class="btn-save" id="read-codex-local-ok">关闭</button></div>
+        `;
+        modalOverlay.appendChild(modal);
+        document.body.appendChild(modalOverlay);
+        const closeModal = () => document.body.removeChild(modalOverlay);
+        modal.querySelector('#read-codex-local-close').addEventListener('click', closeModal);
+        modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) closeModal(); });
+        modal.querySelector('#read-codex-local-ok').addEventListener('click', closeModal);
+      }),
+    );
 
     agySaveBtn.addEventListener('click', () => {
+      if (!isWsConnected()) {
+        showConnBanner();
+        showAgyStatus('连接已断开，未能保存', 'error');
+        return;
+      }
       const config = {
         activeTemplate: agyActiveTemplate,
         templates: agyEditingTemplates,
@@ -5176,42 +5414,6 @@
       send({ type: 'save_agy_config', config });
     });
 
-    _onCodexLocalConfig = (msg) => {
-      const config = msg.config || {};
-      const modalOverlay = document.createElement('div');
-      modalOverlay.className = 'settings-overlay';
-      modalOverlay.style.zIndex = '10001';
-      const modal = document.createElement('div');
-      modal.className = 'settings-panel';
-      modal.style.maxWidth = '460px';
-      const fields = [
-        ['API Key', config.apiKey || '(空)'],
-        ['API Base URL', config.apiBase || '(空)'],
-        ['模型', config.model || '(空)'],
-      ];
-      modal.innerHTML = `
-        <div class="settings-header">
-          <h3>当前 Codex 本地配置</h3>
-          <button class="settings-close" id="read-codex-local-close">&times;</button>
-        </div>
-        ${msg.warning ? `<div class="settings-inline-note" style="color:var(--text-warning, #e8a838)">${escapeHtml(msg.warning)}</div>` : ''}
-        ${!msg.sourceFound ? '<div class="settings-inline-note" style="color:var(--text-warning, #e8a838)">未找到 ~/.codex/ 配置文件。</div>' : ''}
-        ${fields.map(([label, val]) => `
-          <div class="settings-field">
-            <label>${label}</label>
-            <div style="font-size:0.9em;word-break:break-all;color:var(--text-secondary)">${escapeHtml(val)}</div>
-          </div>
-        `).join('')}
-        <div class="settings-actions"><button class="btn-save" id="read-codex-local-ok">关闭</button></div>
-      `;
-      modalOverlay.appendChild(modal);
-      document.body.appendChild(modalOverlay);
-      const closeModal = () => document.body.removeChild(modalOverlay);
-      modal.querySelector('#read-codex-local-close').addEventListener('click', closeModal);
-      modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) closeModal(); });
-      modal.querySelector('#read-codex-local-ok').addEventListener('click', closeModal);
-    };
-
     // === System UI ===
     const closeBtn = panel.querySelector('.settings-close');
     const pwOpenModalBtn = panel.querySelector('#pw-open-modal-btn');
@@ -5220,31 +5422,29 @@
     // Check update button
     const checkUpdateBtn = panel.querySelector('#check-update-btn');
     const updateStatusEl = panel.querySelector('#update-status');
-    let _onUpdateInfo = null;
+    let offUpdateCheck = null;
     checkUpdateBtn.addEventListener('click', () => {
       updateStatusEl.textContent = '正在检查...';
       updateStatusEl.className = 'settings-status';
-      _onUpdateInfo = (info) => {
-        _onUpdateInfo = null;
+      if (offUpdateCheck) offUpdateCheck();
+      offUpdateCheck = wsBus.once('update_info', (info) => {
+        offUpdateCheck = null;
         if (info.error) {
           updateStatusEl.textContent = '检查失败: ' + info.error;
           updateStatusEl.className = 'settings-status error';
           return;
         }
         if (info.hasUpdate) {
-          updateStatusEl.innerHTML = `有新版本 <strong>v${escapeHtml(info.latestVersion)}</strong>（当前 v${escapeHtml(info.localVersion)}）&nbsp;<a href="${escapeHtml(info.releaseUrl)}" target="_blank" style="color:var(--accent)">查看更新</a>`;
+          updateStatusEl.innerHTML = `有新版本 <strong>v${escapeHtml(info.latestVersion)}</strong>（当前 v${escapeHtml(info.localVersion)}）&nbsp;<a href="${escapeHtml(info.releaseUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">查看更新</a>`;
           updateStatusEl.className = 'settings-status success';
         } else {
           updateStatusEl.textContent = `已是最新版本 v${info.localVersion}`;
           updateStatusEl.className = 'settings-status success';
         }
-      };
+      });
       send({ type: 'check_update' });
     });
-
-    // Wire _onUpdateInfo into WS handler via closure
-    const _origOnUpdateInfo = window._ccOnUpdateInfo;
-    window._ccOnUpdateInfo = (info) => { if (_onUpdateInfo) _onUpdateInfo(info); };
+    _settingsUnsubs.push(() => { if (offUpdateCheck) { offUpdateCheck(); offUpdateCheck = null; } });
 
     closeBtn.addEventListener('click', hideSettingsPanel);
     overlay.addEventListener('click', (e) => { if (e.target === overlay) hideSettingsPanel(); });
@@ -5255,18 +5455,12 @@
   function hideSettingsPanel() {
     const overlay = document.getElementById('settings-overlay');
     if (overlay) overlay.remove();
-    document.querySelectorAll('.settings-subpage-overlay').forEach((node) => node.remove());
-    _onNotifyConfig = null;
-    _onNotifyTestResult = null;
-    _onModelConfig = null;
-    _onCodexConfig = null;
-    _onAgyConfig = null;
-    _onAgySaveError = null;
-    _onFetchModelsResult = null;
-    _onClaudeLocalConfig = null;
-    _onCodexLocalConfig = null;
-    _onDevConfig = null;
-    window._ccOnUpdateInfo = null;
+    document.querySelectorAll('.settings-subpage-overlay').forEach((node) => {
+      if (typeof node._cleanup === 'function') node._cleanup();
+      else node.remove();
+    });
+    _settingsUnsubs.forEach((off) => off());
+    _settingsUnsubs = [];
     document.removeEventListener('keydown', _settingsEscape);
   }
 
@@ -5371,8 +5565,6 @@
   }
 
   // --- Password Changed Handler ---
-  let _onPasswordChanged = null;
-
   function handlePasswordChanged(msg) {
     if (msg.success) {
       // Update token
@@ -5390,11 +5582,7 @@
         showToast('密码修改成功');
       }
 
-      // If settings panel change password
-      if (_onPasswordChanged) {
-        _onPasswordChanged({ success: true, message: msg.message });
-        _onPasswordChanged = null;
-      }
+      wsBus.emit('password_changed', { success: true, message: msg.message });
     } else {
       // Force-change error
       const fcStatus = document.querySelector('#fc-status');
@@ -5405,11 +5593,7 @@
         if (btn) btn.disabled = false;
       }
 
-      // Settings panel error
-      if (_onPasswordChanged) {
-        _onPasswordChanged({ success: false, message: msg.message });
-        _onPasswordChanged = null;
-      }
+      wsBus.emit('password_changed', { success: false, message: msg.message });
     }
   }
 
@@ -5455,8 +5639,6 @@
   }
 
   // --- New Session Modal ---
-  let _onCwdSuggestions = null;
-
   function showNewSessionModal() {
     const targetAgent = currentAgent;
     const targetLabel = AGENT_LABELS[targetAgent] || AGENT_LABELS.claude;
@@ -5513,11 +5695,20 @@
     switchTab('local');
 
     // --- Local task view ---
-    const pinned = getPinnedCwds(targetAgent);
-    const recent = getRecentCwds().filter(p => !pinned.includes(p));
-    const dirs = [...pinned, ...recent].slice(0, 5);
-
     let selectedLocalIndex = 0;
+    let customCwdDraft = '';
+    const editedRowCwds = new Map();
+
+    function applySelectedLocalStyle() {
+      localView.querySelectorAll('[data-local-row]').forEach(row => {
+        const idx = Number(row.dataset.localRow);
+        const isSelected = idx === selectedLocalIndex;
+        row.style.borderColor = isSelected ? 'var(--accent)' : 'transparent';
+        row.style.background = isSelected ? 'var(--accent-light, rgba(196,101,74,0.1))' : 'transparent';
+        const radio = row.querySelector('.ns-cwd-radio');
+        if (radio) radio.checked = isSelected;
+      });
+    }
 
     function renderLocalView() {
       const currentPinned = getPinnedCwds(targetAgent);
@@ -5531,18 +5722,19 @@
           ${filledDirs.map((dir, i) => {
             const isPinned = currentPinned.includes(dir);
             const isSelected = selectedLocalIndex === i;
+            const displayVal = editedRowCwds.has(dir) ? editedRowCwds.get(dir) : dir;
             return `
-              <div class="ns-cwd-row" data-local-row="${i}" style="display:flex;gap:6px;align-items:center;padding:4px 6px;border:1px solid ${isSelected ? 'var(--accent)' : 'transparent'};border-radius:8px;background:${isSelected ? 'var(--accent-dim,rgba(100,150,255,0.08))' : 'transparent'};cursor:pointer">
+              <div class="ns-cwd-row" data-local-row="${i}" style="display:flex;gap:6px;align-items:center;padding:4px 6px;border:1px solid ${isSelected ? 'var(--accent)' : 'transparent'};border-radius:8px;background:${isSelected ? 'var(--accent-light, rgba(196,101,74,0.1))' : 'transparent'};cursor:pointer">
                 <input type="radio" name="ns-local-cwd" class="ns-cwd-radio" data-local-radio="${i}" ${isSelected ? 'checked' : ''}>
-                <input type="text" class="modal-text-input ns-cwd-item" value="${escapeHtml(dir)}" data-idx="${i}" style="flex:1;${isPinned ? '' : 'opacity:0.6'}">
+                <input type="text" class="modal-text-input ns-cwd-item" value="${escapeHtml(displayVal)}" data-idx="${i}" data-orig-cwd="${escapeHtml(dir)}" style="flex:1;${isPinned ? '' : 'opacity:0.6'}">
                 <button class="btn-test ns-pin-btn" data-idx="${i}" data-cwd="${escapeHtml(dir)}" style="padding:2px 6px;font-size:0.9em;${isPinned ? 'color:var(--accent)' : ''}" title="${isPinned ? '取消固定' : '固定'}">${isPinned ? '★' : '☆'}</button>
                 <button class="btn-test ns-del-dir-btn" data-idx="${i}" data-cwd="${escapeHtml(dir)}" style="padding:2px 6px;font-size:0.9em" title="移除">✕</button>
               </div>
             `;
           }).join('')}
-          <div class="ns-cwd-row" data-local-row="${filledDirs.length}" style="display:flex;gap:6px;align-items:center;padding:4px 6px;border:1px solid ${selectedLocalIndex === filledDirs.length ? 'var(--accent)' : 'transparent'};border-radius:8px;background:${selectedLocalIndex === filledDirs.length ? 'var(--accent-dim,rgba(100,150,255,0.08))' : 'transparent'};cursor:pointer">
+          <div class="ns-cwd-row" data-local-row="${filledDirs.length}" style="display:flex;gap:6px;align-items:center;padding:4px 6px;border:1px solid ${selectedLocalIndex === filledDirs.length ? 'var(--accent)' : 'transparent'};border-radius:8px;background:${selectedLocalIndex === filledDirs.length ? 'var(--accent-light, rgba(196,101,74,0.1))' : 'transparent'};cursor:pointer">
             <input type="radio" name="ns-local-cwd" class="ns-cwd-radio" data-local-radio="${filledDirs.length}" ${selectedLocalIndex === filledDirs.length ? 'checked' : ''}>
-            <input type="text" id="ns-cwd-custom" class="modal-text-input" placeholder="输入自定义目录" style="flex:1">
+            <input type="text" id="ns-cwd-custom" class="modal-text-input" value="${escapeHtml(customCwdDraft)}" placeholder="输入自定义目录" style="flex:1">
           </div>
         </div>
       `;
@@ -5551,24 +5743,32 @@
         row.addEventListener('click', (e) => {
           if (e.target.closest('.ns-pin-btn') || e.target.closest('.ns-del-dir-btn')) return;
           selectedLocalIndex = Number(row.dataset.localRow);
-          renderLocalView();
+          applySelectedLocalStyle();
         });
       });
 
-      localView.querySelectorAll('.ns-cwd-item, #ns-cwd-custom').forEach(input => {
+      localView.querySelectorAll('.ns-cwd-item').forEach(input => {
         input.addEventListener('focus', () => {
           const row = input.closest('[data-local-row]');
           if (!row) return;
           selectedLocalIndex = Number(row.dataset.localRow);
-          renderLocalView();
-          const freshInput = localView.querySelector(row.dataset.localRow === String(filledDirs.length) ? '#ns-cwd-custom' : `.ns-cwd-item[data-idx="${row.dataset.localRow}"]`);
-          if (freshInput) {
-            const val = freshInput.value;
-            freshInput.focus();
-            if (typeof freshInput.setSelectionRange === 'function') freshInput.setSelectionRange(val.length, val.length);
-          }
+          applySelectedLocalStyle();
+        });
+        input.addEventListener('input', () => {
+          editedRowCwds.set(input.dataset.origCwd || '', input.value);
         });
       });
+
+      const customInput = localView.querySelector('#ns-cwd-custom');
+      if (customInput) {
+        customInput.addEventListener('focus', () => {
+          selectedLocalIndex = filledDirs.length;
+          applySelectedLocalStyle();
+        });
+        customInput.addEventListener('input', () => {
+          customCwdDraft = customInput.value;
+        });
+      }
 
       localView.querySelectorAll('.ns-pin-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -5607,12 +5807,11 @@
     // --- Remote task view ---
     // Fetch dev config for SSH hosts
     let sshHosts = [];
-    const prevOnDevConfig = _onDevConfig;
-    send({ type: 'get_dev_config' });
-    _onDevConfig = (config) => {
+    const offDevConfig = wsBus.on('dev_config', (config) => {
       sshHosts = config.ssh?.hosts || [];
       renderRemoteView();
-    };
+    });
+    send({ type: 'get_dev_config' });
 
     function renderRemoteView() {
       if (sshHosts.length === 0) {
@@ -5622,7 +5821,7 @@
       remoteView.innerHTML = `
         <div style="display:flex;flex-direction:column;gap:6px">
           ${sshHosts.map((host) => `
-            <div style="display:flex;gap:8px;align-items:center;padding:8px;border:1px solid var(--border);border-radius:6px;cursor:pointer;${selectedHostId === host.id ? 'border-color:var(--accent);background:var(--accent-dim,rgba(100,150,255,0.08))' : ''}" data-host-select="${host.id}">
+            <div style="display:flex;gap:8px;align-items:center;padding:8px;border:1px solid var(--border-color);border-radius:6px;cursor:pointer;${selectedHostId === host.id ? 'border-color:var(--accent);background:var(--accent-light, rgba(196,101,74,0.1))' : ''}" data-host-select="${host.id}">
               <input type="radio" name="ns-ssh-host" value="${escapeHtml(host.id)}" ${selectedHostId === host.id ? 'checked' : ''} style="margin:0">
               <div style="flex:1">
                 <div style="font-weight:600">${escapeHtml(host.name || '未命名')}</div>
@@ -5650,8 +5849,7 @@
 
     function close() {
       overlay.remove();
-      _onCwdSuggestions = null;
-      _onDevConfig = prevOnDevConfig;
+      offDevConfig();
     }
 
     overlay.querySelector('#ns-close-btn').addEventListener('click', close);
@@ -5673,6 +5871,7 @@
           return;
         }
         close();
+        clearSessionLoading();
         saveRecentCwd(cwd);
         send({ type: 'new_session', cwd, agent: targetAgent, mode: currentMode, taskMode: 'local' });
       } else {
@@ -5683,14 +5882,13 @@
         }
         const remoteCwd = remoteView.querySelector('#ns-remote-cwd')?.value?.trim() || '';
         close();
+        clearSessionLoading();
         send({ type: 'new_session', agent: targetAgent, mode: currentMode, taskMode: 'remote', sshHostId: selectedHostId, remoteCwd });
       }
     });
   }
 
   // --- Import Native Session Modal ---
-  let _onNativeSessions = null;
-
   function showImportSessionModal() {
     if (currentAgent !== 'claude') return;
     const overlay = document.createElement('div');
@@ -5712,15 +5910,16 @@
 
     document.body.appendChild(overlay);
 
+    let offNativeSessions = null;
     function close() {
       overlay.remove();
-      _onNativeSessions = null;
+      if (offNativeSessions) { offNativeSessions(); offNativeSessions = null; }
     }
 
     overlay.querySelector('#is-close-btn').addEventListener('click', close);
     overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
 
-    _onNativeSessions = (groups) => {
+    offNativeSessions = wsBus.on('native_sessions', (groups) => {
       const body = overlay.querySelector('#is-body');
       if (!body) return;
       if (!groups || groups.length === 0) {
@@ -5764,6 +5963,7 @@
               if (!confirm('由于 cc-web 与本地 CLI 的逻辑不同，导入会话需要解析后方可展示，导入后将覆盖已有内容。确认继续？')) return;
             }
             close();
+            clearSessionLoading();
             send({ type: 'import_native_session', sessionId: sess.sessionId, projectDir: group.dir });
           });
           item.appendChild(info);
@@ -5772,7 +5972,7 @@
         }
         body.appendChild(groupEl);
       }
-    };
+    });
 
     send({ type: 'list_native_sessions' });
   }
@@ -5798,15 +5998,16 @@
 
     document.body.appendChild(overlay);
 
+    let offCodexSessions = null;
     function close() {
       overlay.remove();
-      _onCodexSessions = null;
+      if (offCodexSessions) { offCodexSessions(); offCodexSessions = null; }
     }
 
     overlay.querySelector('#ics-close-btn').addEventListener('click', close);
     overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
 
-    _onCodexSessions = (items) => {
+    offCodexSessions = wsBus.on('codex_sessions', (items) => {
       const body = overlay.querySelector('#ics-body');
       if (!body) return;
       if (!items || items.length === 0) {
@@ -5862,6 +6063,7 @@
             : confirm('将解析本地 Codex rollout 历史并导入当前 Web 视图。确认继续？');
           if (!confirmed) return;
           close();
+          clearSessionLoading();
           send({ type: 'import_codex_session', threadId: sess.threadId, rolloutPath: sess.rolloutPath });
         });
 
@@ -5869,7 +6071,7 @@
         item.appendChild(btn);
         body.appendChild(item);
       });
-    };
+    });
 
     send({ type: 'list_codex_sessions' });
   }

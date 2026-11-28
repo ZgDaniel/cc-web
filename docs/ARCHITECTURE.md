@@ -137,9 +137,16 @@ Codex 支持 `model(effort)` 语法，如 `gpt-5.4(high)`：
 
 Claude 直接 `--model <name>`，不拆分。
 
+### 自定义 Claude 模板（独立 `--settings` 文件）
+
+Claude 自定义模板不再改写宿主机全局 `~/.claude/settings.json`，而是在 `config/claude-runtime-settings/tpl-<hash>.json` 生成 `0600` 权限的隔离配置文件并通过 `--settings <file>` 注入每次 spawn：
+- 不与宿主机终端或并发会话争抢全局 `settings.json`
+- 密钥不出现在 CLI 参数字符串与 `process.log` 中
+- 未设置的 `ANTHROPIC_*` 键显式置空字符串以屏蔽 `~/.claude/settings.json` 的残留键
+
 ### 自定义 Codex profile
 
-每个 Codex profile 创建隔离的 `CODEX_HOME` 目录，内含独立 `config.toml`（base_url / model / auth_method / API key）。环境变量级隔离，多 profile 不串扰。
+每个 Codex profile（以及本地模式）在 `config/codex-profile-home/<local|profile-hash>` 共享独立的 `CODEX_HOME` 目录，内含隔离的 `config.toml` / `auth.json`。环境变量级隔离，多 profile 不串扰，同时避免按会话重复复制整套运行时目录导致磁盘膨胀。
 
 ### Antigravity(agy)：Gemini 原生协议与独立配置
 

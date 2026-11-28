@@ -12,7 +12,8 @@
 ```bash
 npm install                  # 装依赖（仅 ws@8）
 npm start                    # 启动 = node server.js
-npm run regression           # 唯一自动化测试（端到端隔离）
+npm run test:unit            # 核心模块单测（node --test，零外部依赖）
+npm run regression           # 完整自动化验证（模块单测 + 端到端隔离回归）
 node --check server.js       # 后端语法检查
 node --check public/app.js   # 前端语法检查
 ```
@@ -20,8 +21,8 @@ node --check public/app.js   # 前端语法检查
 ## 测试契约（红线）
 
 - **无构建 / 无 lint / 无 Jest / Vitest / Playwright**
-- 唯一自动化验证 = `npm run regression`（隔离实例 + mock CLI + WebSocket 抓包）
-- 无单测命令；聚焦测试需手动窄化 `scripts/regression.js`
+- 完整自动化验证 = `npm run regression`（Node 原生 `node --test` 核心模块单测 + 隔离端到端回归 + mock CLI + WebSocket 抓包）
+- 模块单测位于 `scripts/tests/*.test.js`（`npm run test:unit`）；聚焦端到端测试可手动窄化 `scripts/regression.js`
 - 无前端构建步骤；`server.js` 直接静态托管 `public/`
 
 ## 安全红线（顶级必读）

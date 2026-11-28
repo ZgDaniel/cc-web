@@ -1,35 +1,33 @@
 /**
- * cc-web 服务端主应用（约 3965 行）。
+ * cc-web 服务端主应用（约 5200 行）。
  *
- * 浏览器 UI → 本地 Claude Code / Codex CLI 会话的网关。文件级持久化（无 DB），
- * Claude/Codex detached 子进程 + JSONL tail 推回前端。
+ * 浏览器 UI → 本地 Claude Code / Codex / Antigravity(agy) CLI 会话的网关。
+ * 文件级持久化（无 DB，配合 lib/session-store.js 内存索引与 lib/config-store.js 缓存），
+ * detached 子进程 + FileTailer JSONL tail 推回前端。
  *
- * 顶层组织（按行号近似）：
- *   1-44      模块导入 + 路径常量
- *   46-373    plog 工厂 + 通知系统（pushplus/telegram/serverchan/feishu/qqbot + AI 摘要）
- *   375-539   鉴权 + IP 封禁 + 白名单
- *   540-552   运行时 Map：pendingSlashCommands / pendingCompactRetries /
- *             activeProcesses / wsSessionMap
- *   553-1046  模型模板 / Codex runtime / Dev 配置 / Claude settings 同步
- *   1062-1196 附件系统 + TTL 清理 + wsSend
- *   1198-1311 normalizeSession / loadSession / saveSession
- *   1313-1799 进程生命周期：FileTailer / handleProcessComplete / recoverProcesses
- *   1801-1911 HTTP（仅 3 个端点：附件上传/删除/静态）
- *   1914-2076 WS 握手 + 客户端消息 switch（30 个 type）
- *   2078-3760 WS handler 函数群（handleSlashCommand 2444 / handleMessage 3024 等）
- *   3762-3854 shutdown / killPortOccupant / listen
+ * 核心模块分工：
+ *   - lib/agent-runtime.js   三端 spawn 构造、事件归一化、错误格式化与超限识别
+ *   - lib/session-store.js   会话元数据内存索引（写穿同步）
+ *   - lib/config-store.js    五套配置文件 mtime 缓存、0600 原子写与掩码往返合并
+ *   - lib/context-usage.js   64KB 反向尾扫真实水位估算与窗口解析
+ *   - lib/auth.js            scrypt 密码哈希、token sha256 指纹与原子撤销
+ *   - lib/client-ip.js       防 XFF 伪造的客户端 IP 解析
+ *   - lib/codex-rollouts.js  Codex rollout 头部快扫与完整历史解析
+ *   - lib/fs-utils.js        统一原子写、路径越界校验与 JSONL 扫描
  *
+ * 协议契约：WS C→S 与 S→C 完整清单见 docs/PROTOCOL.md。
  * 详细架构、运行时模型、契约、配置见 docs/。
  */
 
 const http = require('http');
-const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { StringDecoder } = require('string_decoder');
 const { spawn, spawnSync } = require('child_process');
 const { WebSocketServer } = require('ws');
-const { createAgentRuntime } = require('./lib/agent-runtime');
+const { atomicWriteFile, isPathInsideDir, walkJsonlFiles } = require('./lib/fs-utils');
+const { createAgentRuntime, splitCodexModelSpec } = require('./lib/agent-runtime');
 const {
   estimateClaudeContextUsage,
   estimateCodexContextUsage,
@@ -41,6 +39,13 @@ const {
 const { createAuthStore } = require('./lib/auth');
 const { createCodexRolloutStore } = require('./lib/codex-rollouts');
 const { createClientIpResolver } = require('./lib/client-ip');
+const { createSessionIndex } = require('./lib/session-store');
+const {
+  maskSecret,
+  mergeMaskedSecret,
+  findMatchingNamedEntry,
+  createJsonConfigStore,
+} = require('./lib/config-store');
 
 // Load .env
 const envPath = path.join(__dirname, '.env');
@@ -141,38 +146,52 @@ const DEFAULT_SUMMARY_CONFIG = {
   model: '',
 };
 
-function loadNotifyConfig() {
-  try {
-    if (fs.existsSync(NOTIFY_CONFIG_PATH)) {
-      const raw = JSON.parse(fs.readFileSync(NOTIFY_CONFIG_PATH, 'utf8'));
-      // Ensure summary field exists for older configs
-      if (!raw.summary) raw.summary = { ...DEFAULT_SUMMARY_CONFIG };
-      return raw;
-    }
-  } catch {}
-  // First run: migrate from .env PUSHPLUS_TOKEN
-  const token = process.env.PUSHPLUS_TOKEN || '';
-  const config = {
-    provider: token ? 'pushplus' : 'off',
-    pushplus: { token },
+const notifyConfigStore = createJsonConfigStore({
+  filePath: NOTIFY_CONFIG_PATH,
+  atomicWriteJson: (...args) => atomicWriteJson(...args),
+  mode: 0o600,
+  normalize: (raw) => {
+    const cfg = raw && typeof raw === 'object' ? raw : {};
+    if (!cfg.summary) cfg.summary = { ...DEFAULT_SUMMARY_CONFIG };
+    return cfg;
+  },
+  onMissing: () => {
+    const token = process.env.PUSHPLUS_TOKEN || '';
+    const config = {
+      provider: token ? 'pushplus' : 'off',
+      pushplus: { token },
+      telegram: { botToken: '', chatId: '' },
+      serverchan: { sendKey: '' },
+      feishu: { webhook: '' },
+      qqbot: { qmsgKey: '' },
+      summary: { ...DEFAULT_SUMMARY_CONFIG },
+    };
+    saveNotifyConfig(config);
+    return config;
+  },
+  defaultValue: () => ({
+    provider: 'off',
+    pushplus: { token: '' },
     telegram: { botToken: '', chatId: '' },
     serverchan: { sendKey: '' },
     feishu: { webhook: '' },
     qqbot: { qmsgKey: '' },
     summary: { ...DEFAULT_SUMMARY_CONFIG },
-  };
-  saveNotifyConfig(config);
-  return config;
+  }),
+});
+
+function loadNotifyConfig() {
+  return notifyConfigStore.load();
 }
 
 function saveNotifyConfig(config) {
   // notify.json 可能含推送通道 token（pushplus/telegram/serverchan/feishu/qq），强制 0600
-  atomicWriteJson(NOTIFY_CONFIG_PATH, JSON.stringify(config, null, 2), 0o600);
+  // atomicWriteJson(NOTIFY_CONFIG_PATH, ...) 由 notifyConfigStore.save 统一执行并写穿更新缓存
+  notifyConfigStore.save(config);
 }
 
 function maskToken(str) {
-  if (!str || str.length <= 8) return str ? '****' : '';
-  return str.slice(0, 4) + '****' + str.slice(-4);
+  return maskSecret(str);
 }
 
 function getNotifyConfigMasked() {
@@ -456,13 +475,22 @@ function sendNotification(title, content) {
         return resolve({ ok: false, error: `未知通知方式: ${config.provider}` });
     }
 
-    const parsed = new URL(url);
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return resolve({ ok: false, error: `无效的通知 URL: ${url}` });
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return resolve({ ok: false, error: `不支持的通知协议: ${parsed.protocol}` });
+    }
     const contentType = isFormData ? 'application/x-www-form-urlencoded' : 'application/json';
     const reqOptions = {
       method: 'POST',
       headers: { 'Content-Type': contentType, 'Content-Length': Buffer.byteLength(data) },
     };
-    const req = https.request(parsed, reqOptions, (res) => {
+    const transport = parsed.protocol === 'http:' ? http : https;
+    const req = transport.request(parsed, reqOptions, (res) => {
       let body = '';
       res.on('data', (c) => body += c);
       res.on('end', () => {
@@ -496,15 +524,8 @@ function generateRandomPassword(length = 12) {
 const authStore = createAuthStore({ AUTH_CONFIG_PATH, TOKENS_PATH });
 
 function saveAuthConfigAtomic(config) {
-  // 原子写 auth.json（tmp + fsync + rename, 0600）
-  const tmp = AUTH_CONFIG_PATH + '.tmp.' + process.pid + '.' + crypto.randomBytes(4).toString('hex');
-  fs.writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600 });
-  try {
-    const fd = fs.openSync(tmp, 'r');
-    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  } catch {}
-  fs.renameSync(tmp, AUTH_CONFIG_PATH);
-  try { fs.chmodSync(AUTH_CONFIG_PATH, 0o600); } catch {}
+  // 原子写 auth.json（tmp + fsync + rename, 0600，委托 lib/fs-utils.js）
+  atomicWriteFile(AUTH_CONFIG_PATH, JSON.stringify(config, null, 2), { mode: 0o600, fsync: true });
 }
 
 function loadAuthConfig() {
@@ -568,6 +589,7 @@ function ensureAuthLoaded() {
     authConfig = loadAuthConfig();
     // 启动时加载持久化 token（清过期）
     const { map, dirty } = authStore.loadTokens();
+    tokenDiskMtimeMs = getTokensFileMtimeMs();
     // 转换为统一内存结构：digest -> { record, lastActive }
     tokenMemory = new Map();
     for (const [digest, rec] of map) {
@@ -581,67 +603,91 @@ function ensureAuthLoaded() {
 // 活跃 token：digest（sha256）-> { record, lastActive }
 // record 含 issuedAt/expiresAt，lastActive 用于内存活跃续期
 let tokenMemory = new Map();
+let tokenDirty = false;
+let tokenDiskMtimeMs = null;
 const TOKEN_TTL = authStore.TOKEN_TTL_MS;
+
+function getTokensFileMtimeMs() {
+  try { return fs.statSync(TOKENS_PATH).mtimeMs; } catch { return null; }
+}
 
 function persistTokens() {
   const records = Array.from(tokenMemory.values()).map((entry) => entry.record);
   authStore.saveTokens(records);
+  tokenDirty = false;
+  tokenDiskMtimeMs = getTokensFileMtimeMs();
 }
 
-// 校验 token：内存命中优先（续期 lastActive + expiresAt），否则算 digest 比对磁盘
+function reloadTokensIfChangedOnDisk() {
+  const mtimeMs = getTokensFileMtimeMs();
+  if (mtimeMs === null || mtimeMs === tokenDiskMtimeMs) return false;
+  const { map, dirty } = authStore.loadTokens();
+  tokenDiskMtimeMs = mtimeMs;
+  if (dirty) {
+    authStore.saveTokens(Array.from(map.values()));
+    tokenDiskMtimeMs = getTokensFileMtimeMs();
+  }
+  const now = Date.now();
+  // 以磁盘最新集合为准同步内存（新增外部签发 token，并移除已在磁盘被撤销的 token）
+  for (const digest of Array.from(tokenMemory.keys())) {
+    if (!map.has(digest)) tokenMemory.delete(digest);
+  }
+  for (const [digest, rec] of map) {
+    if (!tokenMemory.has(digest)) {
+      tokenMemory.set(digest, { record: rec, lastActive: now });
+    }
+  }
+  return true;
+}
+
+// 校验 token：内存命中优先（续期 lastActive + expiresAt），未命中仅在磁盘 mtime 变化时重载（防无效 token 触发磁盘读放大）
 function isTokenValid(token) {
   if (!token || typeof token !== 'string') return false;
+  ensureAuthLoaded();
   const digest = authStore.digestOf(token);
   const now = Date.now();
-  const hit = tokenMemory.get(digest);
-  if (hit) {
-    // 绝对过期（7d）：拒绝，不滚动续期
-    const absExp = Date.parse(hit.record.absoluteExpiresAt || '');
-    if (Number.isFinite(absExp) && absExp < now) {
-      tokenMemory.delete(digest);
-      persistTokens();
-      return false;
-    }
-    const exp = Date.parse(hit.record.expiresAt || '');
-    if (Number.isFinite(exp) && exp < now) {
-      tokenMemory.delete(digest);
-      persistTokens();
-      return false;
-    }
-    // 续期：滚动 24h 活跃窗口（不动 absoluteExpiresAt）
-    hit.lastActive = now;
-    hit.record.expiresAt = new Date(now + TOKEN_TTL).toISOString();
-    return true;
+  let hit = tokenMemory.get(digest);
+  if (!hit && reloadTokensIfChangedOnDisk()) {
+    hit = tokenMemory.get(digest);
   }
-  // 磁盘兜底（服务重启后内存空，但 token 仍可能在有效期内）
-  const { map, dirty } = authStore.loadTokens();
-  if (dirty) {
-    // 重新写一次清理后的磁盘
-    const cleaned = Array.from(map.values());
-    authStore.saveTokens(cleaned);
+  if (!hit) return false;
+  // 绝对过期（7d）：拒绝，不滚动续期
+  const absExp = Date.parse(hit.record.absoluteExpiresAt || '');
+  if (Number.isFinite(absExp) && absExp < now) {
+    tokenMemory.delete(digest);
+    persistTokens();
+    return false;
   }
-  const rec = map.get(digest);
-  if (!rec) return false;
-  const absExp = Date.parse(rec.absoluteExpiresAt || '');
-  if (Number.isFinite(absExp) && absExp < now) return false;
-  const exp = Date.parse(rec.expiresAt || '');
-  if (Number.isFinite(exp) && exp < now) return false;
-  tokenMemory.set(digest, { record: rec, lastActive: now });
+  const exp = Date.parse(hit.record.expiresAt || '');
+  if (Number.isFinite(exp) && exp < now) {
+    tokenMemory.delete(digest);
+    persistTokens();
+    return false;
+  }
+  // 续期：滚动 24h 活跃窗口（不动 absoluteExpiresAt），标记脏由定时刷盘持久化
+  const prevExp = Date.parse(hit.record.expiresAt || '');
+  hit.lastActive = now;
+  const nextExp = now + TOKEN_TTL;
+  if (!Number.isFinite(prevExp) || nextExp - prevExp > 5 * 60 * 1000) {
+    hit.record.expiresAt = new Date(nextExp).toISOString();
+    tokenDirty = true;
+  }
   return true;
 }
 
 setInterval(() => {
   const now = Date.now();
-  let changed = false;
+  let changed = tokenDirty;
   for (const [digest, entry] of tokenMemory) {
     const exp = Date.parse(entry.record.expiresAt || '');
-    if (Number.isFinite(exp) && exp < now) {
+    const absExp = Date.parse(entry.record.absoluteExpiresAt || '');
+    if ((Number.isFinite(exp) && exp < now) || (Number.isFinite(absExp) && absExp < now)) {
       tokenMemory.delete(digest);
       changed = true;
     }
   }
   if (changed) persistTokens();
-}, 6 * 60 * 60 * 1000).unref();
+}, 15 * 60 * 1000).unref();
 
 // === Anti-brute-force ===
 const AUTH_FAIL_WINDOW = 5 * 60 * 1000; // 5 minutes
@@ -671,12 +717,20 @@ const clientIpResolver = createClientIpResolver(process.env.CC_WEB_TRUSTED_PROXI
 const isTrustedProxy = clientIpResolver.isTrustedProxy;
 const resolveClientIP = clientIpResolver.resolveClientIP;
 
+function isTailscaleIP(ip) {
+  const parts = String(ip).split('.');
+  if (parts.length !== 4) return false;
+  const a = Number(parts[0]);
+  const b = Number(parts[1]);
+  return a === 100 && b >= 64 && b <= 127;
+}
+
 function isWhitelistedIP(ip) {
   if (!ip) return false;
   const cleaned = ip.replace(/^::ffff:/, '');
   return cleaned === '127.0.0.1'
     || cleaned === '::1'
-    || cleaned.startsWith('100.')
+    || isTailscaleIP(cleaned)
     || EXTRA_WHITELIST_IPS.has(cleaned);
 }
 
@@ -746,7 +800,8 @@ const activeLoops = new Map();
 const LOOP_MIN_INTERVAL_MS = 1000;
 const LOOP_MAX_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-// Active processes: sessionId -> { pid, ws, fullText, toolCalls, lastCost, tailer }
+// Active processes: sessionId -> { pid, proc, fullText, toolCalls, lastCost, tailer, ... }
+// 在线查看端由 wsSessionMap 动态维护，支持多标签页/多终端同时实时观看同一运行中会话
 const activeProcesses = new Map();
 
 // Track which session each ws is viewing: ws -> sessionId
@@ -784,18 +839,6 @@ const DEFAULT_CODEX_CONFIG = {
   supportsSearch: false,
   localSnapshot: {},  // saved snapshot of local ~/.codex config (archive-only, no restore)
 };
-
-function splitCodexModelSpec(model) {
-  const raw = String(model || '').trim();
-  if (!raw) return { raw: '', base: '', reasoning: '' };
-  const match = raw.match(/^(.*)\((medium|high|xhigh)\)\s*$/i);
-  if (!match) return { raw, base: raw, reasoning: '' };
-  return {
-    raw,
-    base: String(match[1] || '').trim(),
-    reasoning: String(match[2] || '').trim().toLowerCase(),
-  };
-}
 
 function normalizeCodexModelList(models, defaultModel = '') {
   const seen = new Set();
@@ -866,47 +909,48 @@ function resolveDefaultAgyModel() {
   return String(tpl?.defaultModel || '').trim();
 }
 
+const modelConfigStore = createJsonConfigStore({
+  filePath: MODEL_CONFIG_PATH,
+  atomicWriteJson: (...args) => atomicWriteJson(...args),
+  mode: 0o600,
+  defaultValue: DEFAULT_MODEL_CONFIG,
+  normalize: (raw) => {
+    const cfg = raw && typeof raw === 'object' ? raw : { ...DEFAULT_MODEL_CONFIG };
+    if (!cfg.localSnapshot) cfg.localSnapshot = {};
+    return cfg;
+  },
+});
+
 function loadModelConfig() {
-  try {
-    if (fs.existsSync(MODEL_CONFIG_PATH)) {
-      const config = JSON.parse(fs.readFileSync(MODEL_CONFIG_PATH, 'utf8'));
-      if (!config.localSnapshot) config.localSnapshot = {};
-      return config;
-    }
-  } catch {}
-  return JSON.parse(JSON.stringify(DEFAULT_MODEL_CONFIG));
+  return modelConfigStore.load();
 }
 
 function saveModelConfig(config) {
-  atomicWriteJson(MODEL_CONFIG_PATH, JSON.stringify(config, null, 2));
+  // atomicWriteJson(MODEL_CONFIG_PATH, ...) 由 modelConfigStore.save 统一执行（0600 + 写穿缓存）
+  modelConfigStore.save(config);
 }
 
-function loadCodexConfig() {
-  try {
-    if (fs.existsSync(CODEX_CONFIG_PATH)) {
-      const raw = JSON.parse(fs.readFileSync(CODEX_CONFIG_PATH, 'utf8'));
-      return {
-        mode: raw.mode === 'custom' ? 'custom' : 'local',
-        activeProfile: raw.activeProfile || '',
-        profiles: Array.isArray(raw.profiles) ? raw.profiles.map((profile) => ({
-          name: String(profile?.name || '').trim(),
-          apiKey: String(profile?.apiKey || ''),
-          apiBase: String(profile?.apiBase || '').trim(),
-          model: String(profile?.model || '').trim(),
-          models: normalizeCodexModelList(profile?.models, profile?.model),
-        })).filter((profile) => profile.name) : [],
-        enableSearch: false,
-        supportsSearch: false,
-        storedEnableSearch: !!raw.enableSearch,
-        localSnapshot: raw.localSnapshot || {},
-      };
-    }
-  } catch {}
-  return JSON.parse(JSON.stringify(DEFAULT_CODEX_CONFIG));
-}
-
-function saveCodexConfig(config) {
-  atomicWriteJson(CODEX_CONFIG_PATH, JSON.stringify({
+const codexConfigStore = createJsonConfigStore({
+  filePath: CODEX_CONFIG_PATH,
+  atomicWriteJson: (...args) => atomicWriteJson(...args),
+  mode: 0o600,
+  defaultValue: DEFAULT_CODEX_CONFIG,
+  normalize: (raw) => ({
+    mode: raw?.mode === 'custom' ? 'custom' : 'local',
+    activeProfile: raw?.activeProfile || '',
+    profiles: Array.isArray(raw?.profiles) ? raw.profiles.map((profile) => ({
+      name: String(profile?.name || '').trim(),
+      apiKey: String(profile?.apiKey || ''),
+      apiBase: String(profile?.apiBase || '').trim(),
+      model: String(profile?.model || '').trim(),
+      models: normalizeCodexModelList(profile?.models, profile?.model),
+    })).filter((profile) => profile.name) : [],
+    enableSearch: false,
+    supportsSearch: false,
+    storedEnableSearch: !!raw?.enableSearch,
+    localSnapshot: raw?.localSnapshot || {},
+  }),
+  serialize: (config) => ({
     mode: config.mode === 'custom' ? 'custom' : 'local',
     activeProfile: config.activeProfile || '',
     profiles: Array.isArray(config.profiles) ? config.profiles.map((profile) => ({
@@ -917,7 +961,58 @@ function saveCodexConfig(config) {
       models: normalizeCodexModelList(profile?.models, profile?.model),
     })).filter((profile) => profile.name) : [],
     enableSearch: false,
-  }, null, 2), 0o600);
+    localSnapshot: config.localSnapshot || {},
+  }),
+});
+
+function loadCodexConfig() {
+  return codexConfigStore.load();
+}
+
+function saveCodexConfig(config) {
+  // atomicWriteJson(CODEX_CONFIG_PATH, ...) 由 codexConfigStore.save 统一执行（0600 + 写穿缓存）
+  codexConfigStore.save(config);
+}
+
+function maskSnapshotSecret(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return {};
+  const copy = { ...snapshot };
+  if (typeof copy.apiKey === 'string' && copy.apiKey) {
+    copy.apiKey = maskSecret(copy.apiKey);
+  }
+  return copy;
+}
+
+function mergeLocalSnapshot(incomingSnapshot, existingSnapshot) {
+  const existing = existingSnapshot && typeof existingSnapshot === 'object' ? existingSnapshot : {};
+  if (!incomingSnapshot || typeof incomingSnapshot !== 'object' || Object.keys(incomingSnapshot).length === 0) {
+    return existing;
+  }
+  return {
+    ...incomingSnapshot,
+    apiKey: mergeMaskedSecret(incomingSnapshot.apiKey, existing.apiKey || '', { keepOnEmpty: true }),
+  };
+}
+
+function readClaudeLocalConfigSnapshot() {
+  let settings = {};
+  let sourceFound = false;
+  try {
+    if (fs.existsSync(CLAUDE_SETTINGS_PATH)) {
+      settings = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS_PATH, 'utf8'));
+      sourceFound = true;
+    }
+  } catch {}
+  const env = settings.env || {};
+  const config = {
+    apiKey: env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || '',
+    apiBase: env.ANTHROPIC_BASE_URL || '',
+    defaultModel: env.ANTHROPIC_MODEL || '',
+    opusModel: env.ANTHROPIC_DEFAULT_OPUS_MODEL || '',
+    sonnetModel: env.ANTHROPIC_DEFAULT_SONNET_MODEL || '',
+    haikuModel: env.ANTHROPIC_DEFAULT_HAIKU_MODEL || '',
+  };
+  return { config, sourceFound };
 }
 
 function getCodexConfigMasked() {
@@ -935,13 +1030,8 @@ function getCodexConfigMasked() {
     enableSearch: false,
     supportsSearch: false,
     storedEnableSearch: !!config.storedEnableSearch,
-    localSnapshot: config.localSnapshot || {},
+    localSnapshot: maskSnapshotSecret(config.localSnapshot),
   };
-}
-
-function maskSecret(str) {
-  if (!str || str.length <= 8) return str ? '****' : '';
-  return str.slice(0, 4) + '****' + str.slice(-4);
 }
 
 // === Antigravity(agy) 专属 API 配置 ===
@@ -982,19 +1072,13 @@ function initializeAgyConfigFromModelConfig() {
   return config;
 }
 
-function loadAgyConfig() {
-  try {
-    if (fs.existsSync(AGY_CONFIG_PATH)) {
-      return normalizeAgyConfig(JSON.parse(fs.readFileSync(AGY_CONFIG_PATH, 'utf8')));
-    }
-  } catch (e) {
-    plog('ERROR', 'agy_config_load_failed', { error: String(e && e.message || e) });
-  }
-  return initializeAgyConfigFromModelConfig() || JSON.parse(JSON.stringify(DEFAULT_AGY_CONFIG));
-}
-
-function saveAgyConfig(config) {
-  atomicWriteJson(AGY_CONFIG_PATH, JSON.stringify({
+const agyConfigStore = createJsonConfigStore({
+  filePath: AGY_CONFIG_PATH,
+  atomicWriteJson: (...args) => atomicWriteJson(...args),
+  mode: 0o600,
+  defaultValue: DEFAULT_AGY_CONFIG,
+  normalize: normalizeAgyConfig,
+  serialize: (config) => ({
     activeTemplate: config.activeTemplate || '',
     templates: (config.templates || []).map((t) => ({
       name: String(t?.name || '').trim(),
@@ -1002,7 +1086,18 @@ function saveAgyConfig(config) {
       apiBase: String(t?.apiBase || '').trim(),
       defaultModel: String(t?.defaultModel || '').trim(),
     })).filter((t) => t.name),
-  }, null, 2), 0o600);
+  }),
+  onMissing: initializeAgyConfigFromModelConfig,
+  onLoadError: (e) => plog('ERROR', 'agy_config_load_failed', { error: String(e && e.message || e) }),
+});
+
+function loadAgyConfig() {
+  return agyConfigStore.load();
+}
+
+function saveAgyConfig(config) {
+  // atomicWriteJson(AGY_CONFIG_PATH, ...) 由 agyConfigStore.save 统一执行（0600 + 写穿缓存）
+  agyConfigStore.save(config);
 }
 
 function getAgyConfigMasked() {
@@ -1032,7 +1127,7 @@ function getModelConfigMasked() {
       sonnetModel: t.sonnetModel || '',
       haikuModel: t.haikuModel || '',
     })),
-    localSnapshot: config.localSnapshot || {},
+    localSnapshot: maskSnapshotSecret(config.localSnapshot),
   };
 }
 
@@ -1040,30 +1135,33 @@ function getModelConfigMasked() {
 const DEV_CONFIG_PATH = path.join(CONFIG_DIR, 'dev.json');
 const DEFAULT_DEV_CONFIG = { github: { token: '', repos: [] }, ssh: { hosts: [] }, cloudflare: { apiToken: '', zones: [] } };
 
+const devConfigStore = createJsonConfigStore({
+  filePath: DEV_CONFIG_PATH,
+  atomicWriteJson: (...args) => atomicWriteJson(...args),
+  mode: 0o600,
+  defaultValue: DEFAULT_DEV_CONFIG,
+  normalize: (raw) => ({
+    github: {
+      token: raw?.github?.token || '',
+      repos: Array.isArray(raw?.github?.repos) ? raw.github.repos : [],
+    },
+    ssh: {
+      hosts: Array.isArray(raw?.ssh?.hosts) ? raw.ssh.hosts : [],
+    },
+    cloudflare: {
+      apiToken: raw?.cloudflare?.apiToken || '',
+      zones: Array.isArray(raw?.cloudflare?.zones) ? raw.cloudflare.zones : [],
+    },
+  }),
+});
+
 function loadDevConfig() {
-  try {
-    if (fs.existsSync(DEV_CONFIG_PATH)) {
-      const raw = JSON.parse(fs.readFileSync(DEV_CONFIG_PATH, 'utf8'));
-      return {
-        github: {
-          token: raw.github?.token || '',
-          repos: Array.isArray(raw.github?.repos) ? raw.github.repos : [],
-        },
-        ssh: {
-          hosts: Array.isArray(raw.ssh?.hosts) ? raw.ssh.hosts : [],
-        },
-        cloudflare: {
-          apiToken: raw.cloudflare?.apiToken || '',
-          zones: Array.isArray(raw.cloudflare?.zones) ? raw.cloudflare.zones : [],
-        },
-      };
-    }
-  } catch {}
-  return JSON.parse(JSON.stringify(DEFAULT_DEV_CONFIG));
+  return devConfigStore.load();
 }
 
 function saveDevConfig(config) {
-  atomicWriteJson(DEV_CONFIG_PATH, JSON.stringify(config, null, 2), 0o600);
+  // atomicWriteJson(DEV_CONFIG_PATH, ...) 由 devConfigStore.save 统一执行（0600 + 写穿缓存）
+  devConfigStore.save(config);
 }
 
 function getDevConfigMasked() {
@@ -1102,9 +1200,7 @@ function handleSaveDevConfig(ws, msg) {
     return wsSend(ws, { type: 'error', message: '无效的开发者配置' });
   }
   const current = loadDevConfig();
-  let token = String(msg.config.github?.token || '');
-  // Mask merge: keep existing if masked
-  if (token.includes('****')) token = current.github.token;
+  const token = mergeMaskedSecret(msg.config.github?.token, current.github?.token || '');
   const repos = Array.isArray(msg.config.github?.repos) ? msg.config.github.repos.map(r => ({
     id: r.id || ('r_' + crypto.randomBytes(4).toString('hex')),
     name: String(r.name || '').trim(),
@@ -1116,8 +1212,7 @@ function handleSaveDevConfig(ws, msg) {
   const hosts = Array.isArray(msg.config.ssh?.hosts) ? msg.config.ssh.hosts.map(h => {
     const old = oldHosts.find(oh => oh.id === h.id || oh.name === h.name);
     const authType = h.authType === 'password' ? 'password' : 'key';
-    let password = String(h.password || '');
-    if (password.includes('****')) password = old?.password || '';
+    const password = mergeMaskedSecret(h.password, old?.password || '');
     return {
       id: h.id || ('h_' + crypto.randomBytes(4).toString('hex')),
       name: String(h.name || '').trim(),
@@ -1130,9 +1225,7 @@ function handleSaveDevConfig(ws, msg) {
       description: String(h.description || '').trim(),
     };
   }).filter(h => h.name && h.host) : [];
-  const cfToken = String(msg.config.cloudflare?.apiToken || '');
-  // Mask merge: keep existing if masked (aligned with github token)
-  const resolvedCfToken = cfToken.includes('****') ? (current.cloudflare?.apiToken || '') : cfToken;
+  const resolvedCfToken = mergeMaskedSecret(msg.config.cloudflare?.apiToken, current.cloudflare?.apiToken || '');
   const zones = Array.isArray(msg.config.cloudflare?.zones) ? msg.config.cloudflare.zones.map(z => ({
     id: z.id || ('z_' + crypto.randomBytes(4).toString('hex')),
     name: String(z.name || '').trim(),
@@ -1166,31 +1259,33 @@ function normalizeCodexRuntimeApiBase(apiBase) {
   }
 }
 
-function codexSessionHomeDir(sessionId) {
-  return path.join(CONFIG_DIR, 'codex-session-home', sanitizeId(sessionId || 'default'));
+const CODEX_SESSION_HOME_ROOT = path.join(CONFIG_DIR, 'codex-session-home');
+const CODEX_PROFILE_HOME_ROOT = path.join(CONFIG_DIR, 'codex-profile-home');
+
+function codexProfileHomeDir(runtimeKey) {
+  const key = String(runtimeKey || 'local');
+  if (key === 'local') {
+    return path.join(CODEX_PROFILE_HOME_ROOT, 'local');
+  }
+  const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 12);
+  return path.join(CODEX_PROFILE_HOME_ROOT, `profile-${hash}`);
 }
 
-function walkJsonlFiles(dir, files = []) {
-  let entries;
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return files;
-  }
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) walkJsonlFiles(fullPath, files);
-    else if (entry.isFile() && fullPath.endsWith('.jsonl')) files.push(fullPath);
-  }
-  return files;
-}
-
-function copyCodexThreadRollouts(threadId, targetHomeDir) {
+function copyCodexThreadRollouts(threadId, targetHomeDir, extraSourceDirs = []) {
   if (!threadId || !targetHomeDir) return;
   const targetSessionsDir = path.join(targetHomeDir, 'sessions');
   fs.mkdirSync(targetSessionsDir, { recursive: true });
-  const sourceDirs = [CODEX_SESSIONS_DIR, path.join(CODEX_RUNTIME_HOME, 'sessions')];
+  // 目标目录若已含该 thread 的 rollout，直接跳过（避免每次发消息递归扫描复制）
+  try {
+    if (walkJsonlFiles(targetSessionsDir).some((f) => f.includes(threadId))) return;
+  } catch {}
+  const sourceDirs = [
+    ...extraSourceDirs,
+    CODEX_SESSIONS_DIR,
+    path.join(CODEX_RUNTIME_HOME, 'sessions'),
+  ].filter(Boolean);
   for (const sourceDir of sourceDirs) {
+    if (path.resolve(sourceDir) === path.resolve(targetSessionsDir)) continue;
     try {
       for (const filePath of walkJsonlFiles(sourceDir)) {
         if (!filePath.includes(threadId)) continue;
@@ -1212,27 +1307,85 @@ function prepareCodexLocalRuntimeHome(homeDir) {
     try {
       const source = path.join(sourceHome, filename);
       if (!fs.existsSync(source)) continue;
-      fs.copyFileSync(source, path.join(homeDir, filename));
+      const target = path.join(homeDir, filename);
+      const data = fs.readFileSync(source);
+      atomicWriteJson(target, data, 0o600);
     } catch {}
   }
 }
 
-function ensureCodexSessionHome(session) {
-  if (!session?.id) return CODEX_RUNTIME_HOME;
-  if (!session.codexHomeDir) session.codexHomeDir = codexSessionHomeDir(session.id);
-  if (session.codexThreadId) copyCodexThreadRollouts(session.codexThreadId, session.codexHomeDir);
-  fs.mkdirSync(session.codexHomeDir, { recursive: true });
-  return session.codexHomeDir;
+function cleanupOrphanCodexSessionHomes() {
+  try {
+    if (!fs.existsSync(CODEX_SESSION_HOME_ROOT)) return;
+    const referencedDirs = new Set();
+    for (const meta of sessionIndex.getAll()) {
+      if (meta.codexHomeDir && isPathInsideDir(meta.codexHomeDir, CODEX_SESSION_HOME_ROOT)) {
+        referencedDirs.add(path.resolve(meta.codexHomeDir));
+      }
+      referencedDirs.add(path.resolve(path.join(CODEX_SESSION_HOME_ROOT, sanitizeId(meta.id))));
+    }
+    let removed = 0;
+    let tmpCleaned = 0;
+    for (const entry of fs.readdirSync(CODEX_SESSION_HOME_ROOT, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const fullPath = path.resolve(path.join(CODEX_SESSION_HOME_ROOT, entry.name));
+      if (!referencedDirs.has(fullPath)) {
+        try {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+          removed++;
+        } catch {}
+        continue;
+      }
+      // 历史 per-session 目录仅用于兜底读取 sessions/*.jsonl 与 config.toml，不再作为活跃 CODEX_HOME；
+      // 清理 Codex CLI 留下的大型运行时垃圾（.tmp/、tmp/、shell_snapshots/、skills/、sqlite 缓存库等），保留 sessions/ 与 config.toml。
+      const legacyGarbage = [
+        '.tmp', 'tmp', 'shell_snapshots', 'skills', 'thread-writer-locks',
+        'thread_history_1.sqlite', 'thread_history_1.sqlite-wal', 'thread_history_1.sqlite-shm',
+        'state_5.sqlite', 'state_5.sqlite-wal', 'state_5.sqlite-shm',
+        'logs_2.sqlite', 'logs_2.sqlite-wal', 'logs_2.sqlite-shm',
+        'memories_1.sqlite', 'memories_1.sqlite-wal', 'memories_1.sqlite-shm',
+        'goals_1.sqlite', 'queue_1.sqlite',
+      ];
+      for (const name of legacyGarbage) {
+        const target = path.join(fullPath, name);
+        if (isPathInsideDir(target, CODEX_SESSION_HOME_ROOT) && fs.existsSync(target)) {
+          try {
+            fs.rmSync(target, { recursive: true, force: true });
+            tmpCleaned++;
+          } catch {}
+        }
+      }
+    }
+    if (removed > 0 || tmpCleaned > 0) {
+      plog('INFO', 'codex_orphan_homes_cleaned', { removed, tmpCleaned });
+    }
+  } catch {}
+}
+
+function cleanupLegacyCodexSessionHomeAfterMigration(prevHomeDir, nextHomeDir) {
+  if (!prevHomeDir || !nextHomeDir) return;
+  if (path.resolve(prevHomeDir) === path.resolve(nextHomeDir)) return;
+  if (!isPathInsideDir(prevHomeDir, CODEX_SESSION_HOME_ROOT)) return;
+  try {
+    if (fs.existsSync(prevHomeDir)) {
+      fs.rmSync(prevHomeDir, { recursive: true, force: true });
+    }
+  } catch {}
 }
 
 function prepareCodexCustomRuntime(config, session = null) {
-  const homeDir = ensureCodexSessionHome(session);
+  const prevHomeDir = session?.codexHomeDir || '';
   if (!config || config.mode !== 'custom') {
+    const homeDir = codexProfileHomeDir('local');
     prepareCodexLocalRuntimeHome(homeDir);
+    if (session?.codexThreadId) {
+      copyCodexThreadRollouts(session.codexThreadId, homeDir, prevHomeDir ? [path.join(prevHomeDir, 'sessions')] : []);
+    }
     if (session) {
       session.codexHomeDir = homeDir;
       session.codexRuntimeKey = 'local';
     }
+    cleanupLegacyCodexSessionHomeAfterMigration(prevHomeDir, homeDir);
     return { mode: 'local', homeDir, runtimeKey: 'local' };
   }
   const profiles = Array.isArray(config.profiles) ? config.profiles : [];
@@ -1244,7 +1397,12 @@ function prepareCodexCustomRuntime(config, session = null) {
     return { error: `Codex profile「${activeProfile.name}」缺少 API Key 或 API Base URL。` };
   }
 
+  const runtimeKey = `custom:${activeProfile.name}`;
+  const homeDir = codexProfileHomeDir(runtimeKey);
   fs.mkdirSync(homeDir, { recursive: true });
+  if (session?.codexThreadId) {
+    copyCodexThreadRollouts(session.codexThreadId, homeDir, prevHomeDir ? [path.join(prevHomeDir, 'sessions')] : []);
+  }
   const modelSpec = splitCodexModelSpec(activeProfile.model || DEFAULT_CODEX_MODEL);
   const runtimeApiBase = normalizeCodexRuntimeApiBase(activeProfile.apiBase);
   // 继承用户 ~/.codex/config.toml 顶层 model_context_window（C：存量 bug 修复）。
@@ -1266,11 +1424,12 @@ function prepareCodexCustomRuntime(config, session = null) {
     'wire_api = "responses"',
     '',
   ].join('\n');
-  fs.writeFileSync(path.join(homeDir, 'config.toml'), configToml);
+  atomicWriteJson(path.join(homeDir, 'config.toml'), configToml, 0o600);
   if (session) {
     session.codexHomeDir = homeDir;
-    session.codexRuntimeKey = `custom:${activeProfile.name}`;
+    session.codexRuntimeKey = runtimeKey;
   }
+  cleanupLegacyCodexSessionHomeAfterMigration(prevHomeDir, homeDir);
 
   return {
     mode: 'custom',
@@ -1278,7 +1437,7 @@ function prepareCodexCustomRuntime(config, session = null) {
     apiKey: activeProfile.apiKey,
     apiBase: runtimeApiBase,
     model: activeProfile.model || '',
-    runtimeKey: `custom:${activeProfile.name}`,
+    runtimeKey,
     profileName: activeProfile.name,
   };
 }
@@ -1303,12 +1462,36 @@ function loadClaudeJsonModelMap() {
   }
 }
 
-// Apply model config to runtime MODEL_MAP only (env vars are injected per-spawn, not here)
+// Apply model config to runtime MODEL_MAP only (env vars are injected per-spawn via isolated --settings file)
 const CLAUDE_SETTINGS_PATH = path.join(process.env.HOME || process.env.USERPROFILE || '', '.claude', 'settings.json');
+const CLAUDE_RUNTIME_SETTINGS_DIR = path.join(CONFIG_DIR, 'claude-runtime-settings');
 const SETTINGS_API_KEYS = ['ANTHROPIC_AUTH_TOKEN','ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_OPUS_MODEL','ANTHROPIC_DEFAULT_SONNET_MODEL','ANTHROPIC_DEFAULT_HAIKU_MODEL',
   'ANTHROPIC_REASONING_MODEL'];
 
+// 为 Claude 自定义模板生成 cc-web 私有的 0600 settings 文件（通过 --settings <file> 传给 CLI）：
+// - 彻底不改写本机 ~/.claude/settings.json（多并发会话/本机终端互不踩踏）
+// - 密钥不落 CLI 参数字符串（ps / /proc/pid/cmdline / process.log 均不可见）
+// - 对 SETTINGS_API_KEYS 中模板未配置的键显式置空字符串，屏蔽 ~/.claude/settings.json 中残留的旧 API Key / Base URL
+function prepareClaudeCustomSettingsFile(tpl) {
+  if (!tpl) return null;
+  fs.mkdirSync(CLAUDE_RUNTIME_SETTINGS_DIR, { recursive: true, mode: 0o700 });
+  const env = {};
+  for (const key of SETTINGS_API_KEYS) env[key] = '';
+  if (tpl.apiKey)       env.ANTHROPIC_AUTH_TOKEN = tpl.apiKey;
+  if (tpl.apiBase)      env.ANTHROPIC_BASE_URL = tpl.apiBase;
+  if (tpl.defaultModel) env.ANTHROPIC_MODEL = tpl.defaultModel;
+  if (tpl.opusModel)    env.ANTHROPIC_DEFAULT_OPUS_MODEL = tpl.opusModel;
+  if (tpl.sonnetModel)  env.ANTHROPIC_DEFAULT_SONNET_MODEL = tpl.sonnetModel;
+  if (tpl.haikuModel)   env.ANTHROPIC_DEFAULT_HAIKU_MODEL = tpl.haikuModel;
+
+  const key = crypto.createHash('sha256').update(String(tpl.name || 'default')).digest('hex').slice(0, 16);
+  const filePath = path.join(CLAUDE_RUNTIME_SETTINGS_DIR, `tpl-${key}.json`);
+  atomicWriteJson(filePath, JSON.stringify({ env }, null, 2), 0o600);
+  return filePath;
+}
+
+// 仅保留给用户显式点击「恢复快照」按钮时恢复历史 ~/.claude/settings.json 备份
 function applyCustomTemplateToSettings(tpl) {
   let settings = {};
   try { settings = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS_PATH, 'utf8')); } catch {}
@@ -1323,14 +1506,9 @@ function applyCustomTemplateToSettings(tpl) {
   if (tpl.sonnetModel)  cleanedEnv.ANTHROPIC_DEFAULT_SONNET_MODEL = tpl.sonnetModel;
   if (tpl.haikuModel)   cleanedEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL = tpl.haikuModel;
   settings.env = cleanedEnv;
-  // 原子写入：先写临时文件再 rename，避免 Claude 子进程读到写了一半的文件
-  const tmpPath = CLAUDE_SETTINGS_PATH + '.tmp';
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(settings, null, 2));
-    fs.renameSync(tmpPath, CLAUDE_SETTINGS_PATH);
-  } catch {
-    try { fs.unlinkSync(tmpPath); } catch {}
-  }
+    atomicWriteFile(CLAUDE_SETTINGS_PATH, JSON.stringify(settings, null, 2), { mode: 0o600 });
+  } catch {}
 }
 
 function applyModelConfig() {
@@ -1374,7 +1552,11 @@ const WS_BACKLOG_LIMIT = 4 * 1024 * 1024; // 4MB per socket
 function wsSend(ws, data, dropIfBacklogged = false) {
   if (!ws || ws.readyState !== 1) return;
   if (dropIfBacklogged && ws.bufferedAmount > WS_BACKLOG_LIMIT) return;
-  ws.send(JSON.stringify(data));
+  try {
+    ws.send(JSON.stringify(data));
+  } catch (err) {
+    plog('WARN', 'ws_send_failed', { error: err?.message || String(err) });
+  }
 }
 
 function sanitizeId(id) {
@@ -1670,32 +1852,32 @@ function clearRuntimeSessionId(session) {
   setRuntimeSessionId(session, null);
 }
 
+const sessionIndex = createSessionIndex({
+  sessionsDir: SESSIONS_DIR,
+  getSessionAgent,
+});
+
 function loadSession(id) {
   try {
-    return normalizeSession(JSON.parse(fs.readFileSync(sessionPath(id), 'utf8')));
+    const session = normalizeSession(JSON.parse(fs.readFileSync(sessionPath(id), 'utf8')));
+    sessionIndex.upsert(session);
+    return session;
   } catch {
     return null;
   }
 }
 
-// 原子写 JSON（tmp + rename）：防止崩溃导致 JSON 文件半写状态损坏。
-// 不 fsync（session 数据非高敏感，重启丢失可接受；敏感数据如 tokens.json 由 auth.js 自己原子写）。
+// 原子写 JSON（tmp + rename，委托 lib/fs-utils.js）：防止崩溃导致 JSON 文件半写状态损坏。
+// 不 fsync（session 数据非高敏感，重启丢失可接受；敏感数据如 tokens.json 由 auth.js 开启 fsync）。
 // mode 可选：含密钥的配置（dev.json/codex.json）必须传 0o600 防止 umask 漏洞让同机用户读到。
 function atomicWriteJson(filePath, data, mode) {
-  const dir = path.dirname(filePath);
-  const base = path.basename(filePath);
-  const tmp = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
-  const writeOpts = mode != null ? { mode } : {};
-  fs.writeFileSync(tmp, data, writeOpts);
-  if (mode != null) {
-    try { fs.chmodSync(tmp, mode); } catch {}
-  }
-  fs.renameSync(tmp, filePath);
+  atomicWriteFile(filePath, data, mode != null ? { mode } : undefined);
 }
 
 function saveSession(session) {
   normalizeSession(session);
   atomicWriteJson(sessionPath(session.id), JSON.stringify(session, null, 2));
+  sessionIndex.upsert(session);
 }
 
 function modelShortName(fullModel) {
@@ -1763,28 +1945,80 @@ function cleanRunDir(sessionId) {
   } catch {}
 }
 
+// 统一发送 session_info（含可选历史分块懒加载），消除 /clear、new_session、load_session、handleMessage、导入 6 处手拼漂移
+function sendSessionInfo(ws, session, options = {}) {
+  const {
+    chunkHistory = false,
+    hasUnread = false,
+    cwdOverride = null,
+    contextUsageOverride = undefined,
+    isRunning = activeProcesses.has(session.id),
+    activeOutput = undefined,
+  } = options;
+  const allMessages = Array.isArray(session.messages) ? session.messages : [];
+  const { recentMessages, olderChunks } = chunkHistory
+    ? splitHistoryMessages(allMessages)
+    : { recentMessages: allMessages, olderChunks: [] };
+
+  wsSend(ws, {
+    type: 'session_info',
+    sessionId: session.id,
+    messages: recentMessages,
+    title: session.title,
+    mode: session.permissionMode || 'yolo',
+    model: sessionModelLabel(session),
+    agent: getSessionAgent(session),
+    hasUnread: !!hasUnread,
+    cwd: cwdOverride !== null ? cwdOverride : (session.cwd || null),
+    totalCost: session.totalCost || 0,
+    contextUsage: contextUsageOverride !== undefined ? contextUsageOverride : (session.contextUsage || null),
+    historyTotal: allMessages.length,
+    historyBuffered: recentMessages.length,
+    historyPending: olderChunks.length > 0,
+    updated: session.updated,
+    isRunning: !!isRunning,
+    activeOutput,
+    taskMode: session.taskMode || 'local',
+    sshHostId: session.sshHostId || '',
+    remoteCwd: session.remoteCwd || '',
+  });
+
+  if (olderChunks.length > 0) {
+    olderChunks.forEach((chunk, index) => {
+      wsSend(ws, {
+        type: 'session_history_chunk',
+        sessionId: session.id,
+        messages: chunk,
+        remaining: Math.max(0, olderChunks.length - index - 1),
+      });
+    });
+  }
+}
+
+function buildSessionListPayload() {
+  return { type: 'session_list', sessions: sessionIndex.listForClient(activeProcesses) };
+}
+
 function sendSessionList(ws) {
   try {
-    const files = fs.readdirSync(SESSIONS_DIR).filter(f => f.endsWith('.json'));
-    const sessions = [];
-    for (const f of files) {
-      try {
-        const s = normalizeSession(JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8')));
-        sessions.push({
-          id: s.id,
-          title: s.title || 'Untitled',
-          updated: s.updated,
-          hasUnread: !!s.hasUnread,
-          agent: getSessionAgent(s),
-          isRunning: activeProcesses.has(s.id),
-          group: s.group || '',
-        });
-      } catch {}
-    }
-    sessions.sort((a, b) => new Date(b.updated) - new Date(a.updated));
-    wsSend(ws, { type: 'session_list', sessions });
+    wsSend(ws, buildSessionListPayload());
   } catch {
     wsSend(ws, { type: 'session_list', sessions: [] });
+  }
+}
+
+// 多标签页/多设备同步：构造一次 session_list payload，广播给所有已认证在线连接
+function broadcastSessionList() {
+  let payload;
+  try {
+    payload = buildSessionListPayload();
+  } catch {
+    payload = { type: 'session_list', sessions: [] };
+  }
+  for (const client of wss.clients) {
+    if (client._ccwebAuthed && client.readyState === 1) {
+      wsSend(client, payload);
+    }
   }
 }
 
@@ -1813,27 +2047,20 @@ function sendGroupList(ws) {
 }
 
 // 分组/归组变更后向所有已认证连接广播 group_list + session_list（多设备同步，
-// 遍历写法对齐 handleChangePassword 的踢人遍历，但不 close 连接）
+// 预先构造 payload 一次，避免每个客户端重复扫描目录）
 function broadcastGroupUpdate() {
+  const groupPayload = { type: 'group_list', groups: groups.map((g) => ({ id: g.id, name: g.name })) };
+  const sessionPayload = buildSessionListPayload();
   for (const client of wss.clients) {
     if (client._ccwebAuthed && client.readyState === 1) {
-      sendGroupList(client);
-      sendSessionList(client);
+      wsSend(client, groupPayload);
+      wsSend(client, sessionPayload);
     }
   }
 }
 
 function getSessionIdsInGroup(groupId) {
-  const ids = [];
-  try {
-    for (const f of fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith('.json'))) {
-      try {
-        const s = normalizeSession(JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8')));
-        if ((s.group || '') === groupId) ids.push(s.id);
-      } catch {}
-    }
-  } catch {}
-  return ids;
+  return sessionIndex.idsInGroup(groupId);
 }
 
 function handleGroupCreate(ws, msg) {
@@ -1910,11 +2137,46 @@ function formatLoopInterval(intervalMs) {
   return `${intervalMs / 1000}s`;
 }
 
-function getSessionSocket(sessionId) {
+function getSessionViewers(sessionId) {
+  if (!sessionId) return [];
+  const viewers = [];
   for (const [ws, viewedSessionId] of wsSessionMap) {
-    if (viewedSessionId === sessionId && ws.readyState === 1) return ws;
+    if (ws && viewedSessionId === sessionId && ws._ccwebAuthed && ws.readyState === 1) {
+      viewers.push(ws);
+    }
   }
-  return null;
+  return viewers;
+}
+
+function getSessionSocket(sessionId) {
+  return getSessionViewers(sessionId)[0] || null;
+}
+
+function broadcastToSession(sessionId, data, dropIfBacklogged = false) {
+  const viewers = getSessionViewers(sessionId);
+  for (const viewer of viewers) {
+    wsSend(viewer, data, dropIfBacklogged);
+  }
+  return viewers.length;
+}
+
+// 切换或离开某会话视图时，仅当该会话的最后一个在线查看端离开，才记录 wsDisconnectTime
+function setWsViewingSession(ws, nextSessionId) {
+  if (!ws) return;
+  const prevSessionId = wsSessionMap.get(ws) || null;
+  if (nextSessionId) wsSessionMap.set(ws, nextSessionId);
+  else wsSessionMap.delete(ws);
+
+  if (prevSessionId && prevSessionId !== nextSessionId) {
+    const prevEntry = activeProcesses.get(prevSessionId);
+    if (prevEntry && getSessionViewers(prevSessionId).length === 0) {
+      prevEntry.wsDisconnectTime = new Date().toISOString();
+    }
+  }
+  if (nextSessionId) {
+    const nextEntry = activeProcesses.get(nextSessionId);
+    if (nextEntry) nextEntry.wsDisconnectTime = null;
+  }
 }
 
 function stopSessionLoop(sessionId) {
@@ -1960,10 +2222,9 @@ function runSessionLoop(sessionId) {
 
 function restoreSessionLoops() {
   try {
-    for (const file of fs.readdirSync(SESSIONS_DIR)) {
-      if (!file.endsWith('.json')) continue;
-      const session = loadSession(path.basename(file, '.json'));
-      if (session?.loop) scheduleSessionLoop(session.id);
+    // 复用 sessionIndex（启动已扫过一次 SESSIONS_DIR），仅对带 loop 字段的会话按需 loadSession
+    for (const meta of sessionIndex.getAll()) {
+      if (meta.hasLoop) scheduleSessionLoop(meta.id);
     }
   } catch (err) {
     plog('WARN', 'loop_restore_failed', { error: err.message });
@@ -1986,6 +2247,7 @@ class FileTailer {
     this.onLine = onLine;
     this.offset = 0;
     this.buffer = '';
+    this.decoder = new StringDecoder('utf8');
     this.watcher = null;
     this.interval = null;
     this.stopped = false;
@@ -2011,15 +2273,32 @@ class FileTailer {
       if (stat.size <= this.offset) return;
       const buf = Buffer.alloc(stat.size - this.offset);
       const fd = fs.openSync(this.filePath, 'r');
-      fs.readSync(fd, buf, 0, buf.length, this.offset);
-      fs.closeSync(fd);
-      this.offset = stat.size;
-      this.buffer += buf.toString();
+      let bytesRead = 0;
+      try {
+        bytesRead = fs.readSync(fd, buf, 0, buf.length, this.offset);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (bytesRead <= 0) return;
+      this.offset += bytesRead;
+      this.buffer += this.decoder.write(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
       const lines = this.buffer.split('\n');
       this.buffer = lines.pop();
       for (const line of lines) {
         if (line.trim()) this.onLine(line);
       }
+    } catch {}
+  }
+
+  // 一次性终结刷新：调用 decoder.end() 输出末尾残行，仅供 handleProcessComplete 在 stop() 前调用
+  flush() {
+    this.readNew();
+    try {
+      const trailing = this.decoder.end();
+      if (trailing) this.buffer += trailing;
+      const rest = this.buffer.trim();
+      this.buffer = '';
+      if (rest) this.onLine(rest);
     } catch {}
   }
 
@@ -2030,103 +2309,18 @@ class FileTailer {
   }
 }
 
-// === Process Lifecycle ===
-
-function firstMeaningfulLine(text) {
-  return String(text || '')
-    .split('\n')
-    .map((line) => line.trim())
-    .find(Boolean) || '';
-}
-
-function condenseRuntimeError(raw) {
-  const text = String(raw || '').trim();
-  if (!text) return '';
-  const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
-  const usageIndex = lines.findIndex((line) => /^Usage:/i.test(line));
-  if (usageIndex >= 0) return lines.slice(0, usageIndex).join(' ');
-  return lines.slice(0, 3).join(' ');
-}
-
-function formatRuntimeError(agent, raw, context = {}) {
-  const condensed = condenseRuntimeError(raw);
-  const exitInfo = typeof context.exitCode === 'number' ? `（退出码 ${context.exitCode}）` : '';
-  if (!condensed) {
-    if (agent === 'codex') return `Codex 任务异常结束${exitInfo}，但 CLI 没有返回更多错误信息。`;
-    if (agent === 'agy') return `agy 任务异常结束${exitInfo}，但 CLI 没有返回更多错误信息。`;
-    return `Claude 任务异常结束${exitInfo}，但 CLI 没有返回更多错误信息。`;
-  }
-
-  if (agent === 'agy') {
-    // agy API 模式的已知错误特征（stderr 文本行，exit code 可能为 0）
-    if (/ENOENT|not found|No such file/i.test(condensed)) {
-      return '找不到 agy CLI。请确认 ~/.local/bin/agy 存在（npm i -g @google-antigravity/cli 安装），或在服务环境变量 AGY_PATH 指定路径。';
-    }
-    if (/api key|API key|unauthorized|401|403|permission denied|credential/i.test(condensed)) {
-      return 'agy 鉴权失败。请检查当前激活模板的 API Key 是否有效。';
-    }
-    if (/model .*not (found|supported)|not a valid model|unsupported model/i.test(condensed)) {
-      return `agy 模型不可用：${firstMeaningfulLine(condensed)}。请在模板设置中确认 defaultModel 是中转站支持的 gemini 系列模型。`;
-    }
-    if (/no such host|ENOTFOUND|network|timed out|timeout|connection refused|ECONNRESET/i.test(condensed)) {
-      return 'agy 网络请求失败。请检查模板 apiBase 是否正确、中转站是否可达。';
-    }
-    return `agy 任务失败${exitInfo}：${condensed}`;
-  }
-
-  if (agent === 'codex') {
-    if (/stream disconnected before completion|stream closed before response\.completed|response\.completed/i.test(condensed)) {
-      return 'Codex 上游响应流提前中断：当前自定义 API 的 Responses 流式协议没有完整发送 response.completed。请检查该 API 端点是否完整兼容 OpenAI Responses SSE，或切回确认兼容的 API 模板。';
-    }
-    if (/ENOENT|not found|No such file/i.test(condensed)) {
-      return '找不到 Codex CLI。请检查 Codex 设置里的 CLI 路径，或确认系统 PATH 中可直接运行 `codex`。';
-    }
-    if (/unexpected argument|unexpected option|Usage:\s*codex/i.test(raw || '')) {
-      return `Codex CLI 参数不兼容：${firstMeaningfulLine(condensed)}。建议检查当前 CLI 版本与 cc-web 的参数约定是否匹配。`;
-    }
-    if (/permission denied|EACCES|EPERM/i.test(condensed)) {
-      return 'Codex CLI 启动失败：当前环境没有足够权限执行该命令或访问目标目录。';
-    }
-    if (/authentication|unauthorized|forbidden|login|api key|credential/i.test(condensed)) {
-      return 'Codex 鉴权失败。请确认本机 Codex CLI 已完成登录，且当前凭据仍然有效。';
-    }
-    if (/rate limit|quota|billing|credits/i.test(condensed)) {
-      return 'Codex 请求被额度或速率限制拦截。请检查账号配额、计费状态或稍后重试。';
-    }
-    if (/network|timed out|timeout|ECONNRESET|ENOTFOUND|TLS|certificate|fetch failed/i.test(condensed)) {
-      return 'Codex 运行时网络请求失败。请检查当前网络、代理或证书环境后重试。';
-    }
-    if (/sandbox|approval|read-only|bypass-approvals/i.test(condensed)) {
-      return `Codex 当前的审批或沙箱设置阻止了这次执行：${firstMeaningfulLine(condensed)}`;
-    }
-    return `Codex 任务失败${exitInfo}：${condensed}`;
-  }
-
-  if (/ENOENT|not found|No such file/i.test(condensed)) {
-    return '找不到 Claude CLI。请检查当前环境是否能直接运行 `claude`。';
-  }
-  if (/authentication|unauthorized|forbidden|api key|credential/i.test(condensed)) {
-    return 'Claude 鉴权失败。请确认本机 Claude CLI 已完成登录，且凭据仍然有效。';
-  }
-  return `Claude 任务失败${exitInfo}：${condensed}`;
-}
+// === Process Lifecycle (delegated to lib/agent-runtime.js descriptors) ===
 
 function compactStartMessage(agent) {
-  if (agent === 'codex') return '正在执行 Codex /compact 压缩上下文，请稍候…';
-  if (agent === 'agy') return '正在执行 Antigravity /compact 压缩上下文，请稍候…';
-  return '正在执行 Claude 原生 /compact 压缩上下文，请稍候…';
+  return getAgentDescriptor(agent).compactStart;
 }
 
 function compactDoneMessage(agent) {
-  if (agent === 'codex') return '上下文压缩完成。已执行 Codex /compact，下次继续在同一会话发送即可。';
-  if (agent === 'agy') return '上下文压缩完成。已执行 Antigravity /compact，下次继续在同一会话发送即可。';
-  return '上下文压缩完成。已按 Claude Code 原生策略执行 /compact，下次继续在同一会话发送即可。';
+  return getAgentDescriptor(agent).compactDone;
 }
 
 function initStartMessage(agent) {
-  if (agent === 'codex') return '正在分析项目并生成 AGENTS.md ...';
-  if (agent === 'agy') return '正在分析项目并生成 AGENTS.md ...';
-  return '正在分析项目并生成 CLAUDE.md ...';
+  return getAgentDescriptor(agent).initStart;
 }
 
 function buildAgentsInitPrompt(cwd, agent = 'codex') {
@@ -2147,31 +2341,11 @@ function buildAgentsInitPrompt(cwd, agent = 'codex') {
 }
 
 function compactAutoStartMessage(agent) {
-  if (agent === 'codex') return '检测到上下文达到上限，正在按 Codex /compact 自动压缩，然后继续当前任务…';
-  if (agent === 'agy') return '检测到上下文达到上限，正在按 Antigravity /compact 自动压缩，然后继续当前任务…';
-  return '检测到上下文达到上限，正在按 Claude Code 原版策略自动执行 /compact，然后继续当前任务…';
+  return getAgentDescriptor(agent).compactAutoStart;
 }
 
 function compactAutoResumeMessage(agent) {
-  if (agent === 'codex') return '检测到上一条请求因上下文过大失败，现已按 Codex 压缩计划继续执行。';
-  if (agent === 'agy') return '检测到上一条请求因上下文过大失败，现已按 Antigravity 压缩检查点继续执行。';
-  return '检测到上一条请求因上下文过大失败，现已自动按压缩计划继续执行。';
-}
-
-function isContextLimitError(agent, raw) {
-  const text = String(raw || '');
-  if (!text) return false;
-  if (agent === 'claude') {
-    // P0：Claude 超限识别。原版只匹配 `Request too large (max 20MB)`（请求体大小限制，
-    // 不是 token 超限），导致 Claude 侧自动 compact 兜底长期失效。
-    // 现补全 token 超限短语（均短语级匹配，禁止裸词宽匹配避免误判模型正文）：
-    //   - "prompt is too long"           ← API Error: Prompt is too long: N tokens > M maximum
-    //   - "context window / length"
-    //   - "exceed(s|ed) the maximum/context/token (limit/length)"
-    //   - "token limit" / "too many input tokens" / "maximum context length"
-    return /Request too large \(max 20MB\)|prompt is too long|context (window|length)|exceed(?:ed|s)?\s*(?:the\s*)?(?:maximum|context|token)|token limit|too many (?:input\s+)?tokens|maximum(?:\s+context)?\s+length/i.test(text);
-  }
-  return /context\s+(window|length)|maximum context length|context limit|token limit|too many tokens|input.*too long|prompt.*too long|request too large|please use\s*\/compact|use\s*\/compact|reduce (the )?(input|prompt|message)|exceed(?:ed|s).*(token|context)/i.test(text);
+  return getAgentDescriptor(agent).compactAutoResume;
 }
 
 /**
@@ -2195,7 +2369,8 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   if (!entry) return;
 
   const completeTime = new Date().toISOString();
-  const wsConnected = !!entry.ws;
+  const initialViewers = getSessionViewers(sessionId);
+  const wsConnected = initialViewers.length > 0;
   const disconnectGap = entry.wsDisconnectTime
     ? ((new Date(completeTime) - new Date(entry.wsDisconnectTime)) / 1000).toFixed(1) + 's'
     : null;
@@ -2203,10 +2378,10 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   const pendingRetry = pendingCompactRetries.get(sessionId) || null;
   let contextLimitExceeded = false;
 
-  // 先把 output.jsonl 剩余内容读完并停掉 tailer，确保 entry.fullText / entry.toolCalls /
+  // 先把 output.jsonl 剩余内容（含末尾无换行残行）读完并停掉 tailer，确保 entry.fullText / entry.toolCalls /
   // entry.lastError / entry.agyResultSuccess 已包含子进程退出前最后几行事件（如短任务/compact 的 result）
   if (entry.tailer) {
-    entry.tailer.readNew();
+    entry.tailer.flush();
     entry.tailer.stop();
   }
 
@@ -2220,15 +2395,17 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     }
   } catch {}
 
+  const isAbnormalSignal = !!signal && signal !== 'SIGTERM' && signal !== 'unknown (detected by monitor)';
+  const agyEmptyWithoutResult = entry.agent === 'agy' && !entry.agyResultSuccess && !entry.fullText && !(entry.toolCalls || []).length;
   const rawCompletionError = entry.lastError || (
-    ((typeof exitCode === 'number' && exitCode !== 0) || (!!signal && signal !== 'SIGTERM'))
+    ((typeof exitCode === 'number' && exitCode !== 0) || isAbnormalSignal)
       ? (stderrSnippet || null)
       // agy 特例：API 报错（鉴权失败/超时/模型不存在）时 exit code 仍可能为 0，
       // 且不产生任何 NDJSON result(SUCCESS) 事件（AGY_ERROR 文本只落 stderr）。
       // 若已收到 result.status === 'SUCCESS'（如 /compact 成功无文本输出但 stderr 打印 warning），
-      // 则不得误判为报错。
-      : (entry.agent === 'agy' && !entry.agyResultSuccess && !entry.fullText && !(entry.toolCalls || []).length && stderrSnippet)
-        ? stderrSnippet
+      // 则不得误判为报错；若既无 result(SUCCESS) 也无任何文本/工具调用，明确提示避免静默空结束。
+      : agyEmptyWithoutResult
+        ? (stderrSnippet || 'Antigravity 未返回有效结果就退出了，请检查日志或重试')
         : null
   );
   contextLimitExceeded = isContextLimitError(entry.agent || 'claude', `${entry.fullText || ''}\n${stderrSnippet || ''}\n${rawCompletionError || ''}`);
@@ -2268,34 +2445,42 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     && !entry.codexResumeFallbackAttempted
     && /custom tool call output is missing/i.test(`${stderrSnippet}\n${rawCompletionError || ''}`)
   );
-  if (retryCodexWithoutResume) {
-    clearRuntimeSessionId(session);
-    session.updated = new Date().toISOString();
-    saveSession(session);
-    completionError = null;
-  }
-  // 落盘结果：有回复文本或有工具调用时均保存（避免长工具轮被中断后刷新页面丢失全部工具记录）
-  if (session && (entry.fullText || (entry.toolCalls && entry.toolCalls.length > 0))) {
-    const msg = {
-      role: 'assistant',
-      content: entry.fullText || '',
-      toolCalls: entry.toolCalls || [],
-      timestamp: new Date().toISOString(),
-    };
-    if (entry.fullTextTruncated) msg.truncated = true;
-    if (entry.toolCallsTruncated) msg.toolCallsTruncated = true;
-    session.messages.push(msg);
-    session.updated = new Date().toISOString();
-    if (!entry.ws) session.hasUnread = true;
-    saveSession(session);
-  }
-
-  if (pendingSlash?.kind === 'compact' && session) {
-    if (entry.lastCost) {
-      session.totalCost = Math.max(0, (session.totalCost || 0) - entry.lastCost);
+  // 合并本轮结果落盘：一次性写入 contextUsage、assistant 消息、compact cost 调整，避免每轮多次全量原子写
+  if (session) {
+    let dirty = false;
+    if (entry.contextUsageDirty) {
+      session.contextUsage = entry.contextUsage;
+      dirty = true;
     }
-    session.updated = new Date().toISOString();
-    saveSession(session);
+    if (retryCodexWithoutResume) {
+      clearRuntimeSessionId(session);
+      session.updated = new Date().toISOString();
+      completionError = null;
+      dirty = true;
+    }
+    // 落盘结果：有回复文本或有工具调用时均保存（避免长工具轮被中断后刷新页面丢失全部工具记录）
+    if (entry.fullText || (entry.toolCalls && entry.toolCalls.length > 0)) {
+      const msg = {
+        role: 'assistant',
+        content: entry.fullText || '',
+        toolCalls: entry.toolCalls || [],
+        timestamp: new Date().toISOString(),
+      };
+      if (entry.fullTextTruncated) msg.truncated = true;
+      if (entry.toolCallsTruncated) msg.toolCallsTruncated = true;
+      session.messages.push(msg);
+      session.updated = new Date().toISOString();
+      if (getSessionViewers(sessionId).length === 0) session.hasUnread = true;
+      dirty = true;
+    }
+    if (pendingSlash?.kind === 'compact') {
+      if (entry.lastCost) {
+        session.totalCost = Math.max(0, (session.totalCost || 0) - entry.lastCost);
+      }
+      session.updated = new Date().toISOString();
+      dirty = true;
+    }
+    if (dirty) saveSession(session);
   }
 
   let shouldReturnForFollowup = false;
@@ -2305,55 +2490,67 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   cleanRunDir(sessionId);
   pendingSlashCommands.delete(sessionId);
 
-  // Notify client
-  if (entry.ws) {
-    if (pendingSlash?.kind === 'compact') {
-      const retry = pendingCompactRetries.get(sessionId);
-      const autoRetryRequested = !!(retry?.text && retry?.reason === 'auto');
-      if (autoRetryRequested) {
-        if (contextLimitExceeded) {
-          pendingCompactRetries.delete(sessionId);
-          wsSend(entry.ws, { type: 'system_message', message: '已尝试执行 /compact，但仍未成功解除上下文超限。请手动缩小输入范围后重试。' });
-        } else {
-          wsSend(entry.ws, { type: 'system_message', message: compactDoneMessage(entry.agent || 'claude') });
-          wsSend(entry.ws, { type: 'system_message', message: compactAutoResumeMessage(entry.agent || 'claude') });
-          shouldReturnForFollowup = true;
+  // Notify all viewing clients of this session
+  const viewers = getSessionViewers(sessionId);
+  const hasActiveWs = viewers.length > 0;
+  const primaryViewer = viewers[0] || null;
+  if (pendingSlash?.kind === 'compact') {
+    const retry = pendingCompactRetries.get(sessionId);
+    const autoRetryRequested = !!(retry?.text && retry?.reason === 'auto');
+    if (autoRetryRequested) {
+      if (contextLimitExceeded) {
+        pendingCompactRetries.delete(sessionId);
+        if (hasActiveWs) {
+          broadcastToSession(sessionId, { type: 'system_message', sessionId, message: '已尝试执行 /compact，但仍未成功解除上下文超限。请手动缩小输入范围后重试。' });
         }
       } else {
-        wsSend(entry.ws, { type: 'system_message', message: compactDoneMessage(entry.agent || 'claude') });
+        if (hasActiveWs) {
+          broadcastToSession(sessionId, { type: 'system_message', sessionId, message: compactDoneMessage(entry.agent || 'claude') });
+          broadcastToSession(sessionId, { type: 'system_message', sessionId, message: compactAutoResumeMessage(entry.agent || 'claude') });
+        }
+        shouldReturnForFollowup = true;
       }
+    } else if (hasActiveWs) {
+      broadcastToSession(sessionId, { type: 'system_message', sessionId, message: compactDoneMessage(entry.agent || 'claude') });
     }
+  }
 
-    // Claude / Codex / Antigravity 均支持原生 /compact：检测到上下文超限时自动压缩并重放原消息
-    if (contextLimitExceeded && !pendingSlash && session && getRuntimeSessionId(session)) {
-      pendingCompactRetries.set(sessionId, { text: pendingRetry?.text || '', mode: pendingRetry?.mode || session.permissionMode || 'yolo', reason: 'auto' });
-      wsSend(entry.ws, { type: 'system_message', message: compactAutoStartMessage(entry.agent || 'claude') });
-      shouldAutoCompact = true;
+  // Claude / Codex / Antigravity 均支持原生 /compact：检测到上下文超限时自动压缩并重放原消息（含断线后台态）
+  if (contextLimitExceeded && !pendingSlash && session && getRuntimeSessionId(session)) {
+    pendingCompactRetries.set(sessionId, {
+      text: pendingRetry?.text || entry.inputText || '',
+      mode: pendingRetry?.mode || session.permissionMode || 'yolo',
+      reason: 'auto',
+      alreadyRecordedInHistory: pendingRetry?.alreadyRecordedInHistory !== false,
+    });
+    if (hasActiveWs) {
+      broadcastToSession(sessionId, { type: 'system_message', sessionId, message: compactAutoStartMessage(entry.agent || 'claude') });
     }
+    shouldAutoCompact = true;
+  }
 
+  if (hasActiveWs) {
     if (completionError && !entry.errorSent && !shouldAutoCompact) {
       entry.errorSent = true;
-      wsSend(entry.ws, { type: 'error', message: completionError });
+      broadcastToSession(sessionId, { type: 'error', message: completionError });
     }
 
-    wsSend(entry.ws, { type: 'done', sessionId, costUsd: entry.lastCost || null });
-    sendSessionList(entry.ws);
+    broadcastToSession(sessionId, { type: 'done', sessionId, costUsd: entry.lastCost || null });
+    broadcastSessionList();
     // Push notification when trigger='always' (user online but still wants notification)
     (() => {
       const notifyCfg = loadNotifyConfig();
       if (!notifyCfg.provider || notifyCfg.provider === 'off') return;
       if ((notifyCfg.summary?.trigger || 'background') !== 'always') return;
-      const sess = loadSession(sessionId);
-      buildNotifyContent(entry, sess, completionError, contextLimitExceeded).then(({ title: ntitle, content }) => {
+      buildNotifyContent(entry, session, completionError, contextLimitExceeded).then(({ title: ntitle, content }) => {
         sendNotification(ntitle, content);
       });
     })();
-  } else {
-    // Process completed while browser was disconnected — notify all connected clients
-    const sess = loadSession(sessionId);
-    const title = sess?.title || 'Untitled';
+  } else if (!shouldAutoCompact && !shouldReturnForFollowup && !retryCodexWithoutResume) {
+    // Process completed while browser was disconnected — notify all authenticated clients
+    const title = session?.title || 'Untitled';
     for (const client of wss.clients) {
-      if (client.readyState === 1) {
+      if (client._ccwebAuthed && client.readyState === 1) {
         wsSend(client, {
           type: 'background_done',
           sessionId,
@@ -2364,14 +2561,16 @@ function handleProcessComplete(sessionId, exitCode, signal) {
       }
     }
     // Push notification (background task)
-    buildNotifyContent(entry, sess, completionError, contextLimitExceeded).then(({ title: ntitle, content }) => {
+    buildNotifyContent(entry, session, completionError, contextLimitExceeded).then(({ title: ntitle, content }) => {
       sendNotification(ntitle, content);
     });
   }
 
-  if (retryCodexWithoutResume && entry.ws && entry.ws.readyState === 1 && session) {
-    wsSend(entry.ws, { type: 'system_message', message: '当前 Codex 线程包含无法由 cc-web 回放的宿主工具调用，已自动新建上下文并重试本次请求。' });
-    handleMessage(entry.ws, {
+  if (retryCodexWithoutResume && session) {
+    if (hasActiveWs) {
+      broadcastToSession(sessionId, { type: 'system_message', sessionId, message: '当前 Codex 线程包含无法由 cc-web 回放的宿主工具调用，已自动新建上下文并重试本次请求。' });
+    }
+    handleMessage(primaryViewer, {
       text: entry.inputText,
       sessionId,
       mode: entry.mode || session.permissionMode || 'yolo',
@@ -2380,44 +2579,56 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     return;
   }
 
-  if (!shouldReturnForFollowup && !shouldAutoCompact && !contextLimitExceeded && pendingRetry && pendingRetry.text === (entry.fullText || '').trim()) {
+  // 正常完成（不进入 auto-compact 或 replay）：彻底清理本轮遗留的 normal retry 条目，防止长期泄漏与串台
+  if (!shouldReturnForFollowup && !shouldAutoCompact && pendingRetry?.reason !== 'auto') {
     pendingCompactRetries.delete(sessionId);
   }
 
-  if (shouldReturnForFollowup && entry.ws && entry.ws.readyState === 1 && session) {
+  if (shouldReturnForFollowup && session) {
     if (pendingSlash?.kind === 'compact') {
       const retry = pendingCompactRetries.get(sessionId);
       if (retry?.text) {
         pendingCompactRetries.delete(sessionId);
-        handleMessage(entry.ws, { text: retry.text, sessionId, mode: retry.mode || session.permissionMode || 'yolo' });
+        // 事后超限自动压缩重放时，原用户消息已在首轮落盘（alreadyRecordedInHistory=true），
+        // 重放须传 hideInHistory 避免历史中重复出现两条完全相同的用户消息；
+        // 预防性压缩（preemptive）首轮尚未落盘，重放时按正常历史记录一次。
+        handleMessage(
+          primaryViewer,
+          { text: retry.text, sessionId, mode: retry.mode || session.permissionMode || 'yolo' },
+          { hideInHistory: !!retry.alreadyRecordedInHistory }
+        );
       }
       return;
     }
   }
 
-  if (shouldAutoCompact && entry.ws && entry.ws.readyState === 1 && session) {
+  if (shouldAutoCompact && session) {
     pendingSlashCommands.set(sessionId, { kind: 'compact' });
-    handleMessage(entry.ws, { text: '/compact', sessionId, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
+    handleMessage(primaryViewer, { text: '/compact', sessionId, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
     return;
   }
 }
 
-// Global PID monitor: detect process completion (especially after server restart)
+// Global PID monitor: detect process completion for detached processes recovered after server restart
+// (processes spawned by this server instance are handled authoritatively by proc.on('exit'),
+// avoiding the 300ms flush window race that previously produced exitCode=null false errors).
 setInterval(() => {
   for (const [sessionId, entry] of activeProcesses) {
+    if (entry.hasExitListener || entry.exitPending) continue;
     if (entry.pid && !isProcessRunning(entry.pid)) {
       plog('INFO', 'pid_monitor_detected_exit', {
         sessionId: sessionId.slice(0, 8),
         pid: entry.pid,
-        wsConnected: !!entry.ws,
+        wsConnected: getSessionViewers(sessionId).length > 0,
       });
-      handleProcessComplete(sessionId, null, 'unknown (detected by monitor)');
+      handleProcessComplete(sessionId, null, null);
     }
   }
-}, 2000);
+}, 2000).unref();
 
 cleanupExpiredAttachments();
-setInterval(cleanupExpiredAttachments, 6 * 60 * 60 * 1000);
+cleanupOrphanCodexSessionHomes();
+setInterval(cleanupExpiredAttachments, 6 * 60 * 60 * 1000).unref();
 
 /**
  * 启动时扫描所有残留 sessions/*-run/ 目录，恢复 detached 子进程。
@@ -2434,7 +2645,7 @@ function recoverProcesses() {
     if (entries.length === 0) return;
     plog('INFO', 'recovery_start', { runDirs: entries.length });
     for (const dirName of entries) {
-      const sessionId = dirName.replace('-run', '');
+      const sessionId = dirName.replace(/-run$/, '');
       const dir = path.join(SESSIONS_DIR, dirName);
       const pidPath = path.join(dir, 'pid');
       const outputPath = path.join(dir, 'output.jsonl');
@@ -2451,7 +2662,25 @@ function recoverProcesses() {
       if (isProcessRunning(pid)) {
         console.log(`[recovery] Re-attaching to session ${sessionId} (PID ${pid})`);
         plog('INFO', 'recovery_alive', { sessionId: sessionId.slice(0, 8), pid, agent });
-        const entry = { pid, ws: null, agent, fullText: '', toolCalls: [], lastCost: null, lastUsage: null, lastError: null, errorSent: false, tailer: null };
+        const entry = {
+          pid,
+          ws: null,
+          agent,
+          model: session?.model || null,
+          initialWindowTokens: session?.contextUsage?.windowTokens || null,
+          contextUsage: session?.contextUsage || null,
+          contextUsageDirty: false,
+          cwd: session?.cwd || null,
+          codexHomeDir: session?.codexHomeDir || '',
+          codexRuntimeKey: session?.codexRuntimeKey || '',
+          fullText: '',
+          toolCalls: [],
+          lastCost: null,
+          lastUsage: null,
+          lastError: null,
+          errorSent: false,
+          tailer: null,
+        };
         activeProcesses.set(sessionId, entry);
 
         if (fs.existsSync(outputPath)) {
@@ -2468,7 +2697,24 @@ function recoverProcesses() {
         console.log(`[recovery] Processing completed output for session ${sessionId}`);
         plog('INFO', 'recovery_dead', { sessionId: sessionId.slice(0, 8), pid, agent });
         if (fs.existsSync(outputPath)) {
-          const tempEntry = { pid: 0, ws: null, agent, fullText: '', toolCalls: [], lastCost: null, lastUsage: null, lastError: null, errorSent: false, tailer: null };
+          const tempEntry = {
+            pid: 0,
+            ws: null,
+            agent,
+            model: session?.model || null,
+            initialWindowTokens: session?.contextUsage?.windowTokens || null,
+            contextUsage: session?.contextUsage || null,
+            contextUsageDirty: false,
+            codexHomeDir: session?.codexHomeDir || '',
+            codexRuntimeKey: session?.codexRuntimeKey || '',
+            fullText: '',
+            toolCalls: [],
+            lastCost: null,
+            lastUsage: null,
+            lastError: null,
+            errorSent: false,
+            tailer: null,
+          };
           const content = fs.readFileSync(outputPath, 'utf8');
           for (const line of content.split('\n')) {
             if (!line.trim()) continue;
@@ -2477,13 +2723,17 @@ function recoverProcesses() {
               processRuntimeEvent(tempEntry, event, sessionId);
             } catch {}
           }
-          if (session && (tempEntry.fullText || (tempEntry.toolCalls && tempEntry.toolCalls.length > 0))) {
-            session.messages.push({
-              role: 'assistant',
-              content: tempEntry.fullText || '',
-              toolCalls: tempEntry.toolCalls || [],
-              timestamp: new Date().toISOString(),
-            });
+          if (session && (tempEntry.fullText || (tempEntry.toolCalls && tempEntry.toolCalls.length > 0) || tempEntry.contextUsageDirty)) {
+            if (tempEntry.contextUsageDirty) session.contextUsage = tempEntry.contextUsage;
+            if (tempEntry.fullText || (tempEntry.toolCalls && tempEntry.toolCalls.length > 0)) {
+              session.messages.push({
+                role: 'assistant',
+                content: tempEntry.fullText || '',
+                toolCalls: tempEntry.toolCalls || [],
+                timestamp: new Date().toISOString(),
+              });
+              session.hasUnread = true;
+            }
             session.updated = new Date().toISOString();
             saveSession(session);
           }
@@ -2508,7 +2758,13 @@ const server = http.createServer((req, res) => {
   res.setHeader('Content-Security-Policy', CSP_HEADER);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  let url;
+  try {
+    url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Bad Request');
+  }
 
   // 统一 /api/* 前置封禁检查：IP 被封后任何 API 调用都直接 403
   if (url.pathname.startsWith('/api/')) {
@@ -2525,7 +2781,12 @@ const server = http.createServer((req, res) => {
       return jsonResponse(res, 401, { ok: false, message: 'Not authenticated' });
     }
     const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-    const rawName = decodeURIComponent(String(req.headers['x-filename'] || 'image'));
+    let rawName = 'image';
+    try {
+      rawName = decodeURIComponent(String(req.headers['x-filename'] || 'image'));
+    } catch {
+      return jsonResponse(res, 400, { ok: false, message: '非法文件名编码' });
+    }
     const filename = safeFilename(rawName);
     // 双路判定（v1.6.0）：Content-Type 命中图片 MIME 白名单 → image；
     // 否则 X-Filename 扩展名命中文件白名单 → file；两者皆非 → 415 拒绝
@@ -2538,17 +2799,21 @@ const server = http.createServer((req, res) => {
     let total = 0;
     let aborted = false;
     req.on('data', (chunk) => {
+      if (aborted) return;
       total += chunk.length;
       if (total > MAX_ATTACHMENT_SIZE) {
         aborted = true;
-        req.destroy();
+        chunks.length = 0;
+        if (!res.headersSent) jsonResponse(res, 413, { ok: false, message: '附件大小不能超过 10MB' });
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
       if (aborted) {
-        return jsonResponse(res, 413, { ok: false, message: '附件大小不能超过 10MB' });
+        if (!res.headersSent) return jsonResponse(res, 413, { ok: false, message: '附件大小不能超过 10MB' });
+        return;
       }
       const buffer = Buffer.concat(chunks);
       if (buffer.length === 0) {
@@ -2613,10 +2878,16 @@ const server = http.createServer((req, res) => {
     return jsonResponse(res, 200, { ok: true });
   }
 
-  let filePath = path.join(PUBLIC_DIR, url.pathname === '/' ? 'index.html' : url.pathname);
-  filePath = path.resolve(filePath);
+  let decodedPathname;
+  try {
+    decodedPathname = decodeURIComponent(url.pathname === '/' ? 'index.html' : url.pathname);
+  } catch {
+    res.writeHead(400);
+    return res.end('Bad Request');
+  }
+  const filePath = path.resolve(path.join(PUBLIC_DIR, decodedPathname));
 
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  if (!isPathInsideDir(filePath, PUBLIC_DIR)) {
     res.writeHead(403);
     return res.end('Forbidden');
   }
@@ -2636,7 +2907,9 @@ const server = http.createServer((req, res) => {
 });
 
 // === WebSocket Server ===
-const wss = new WebSocketServer({ server });
+// 限制单帧最大 2MB（附件均走 HTTP /api/attachments，WS 仅传 JSON 文本/控制帧，防止未鉴权超大帧耗尽内存）
+const WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
+const wss = new WebSocketServer({ server, maxPayload: WS_MAX_PAYLOAD_BYTES });
 
 wss.on('connection', (ws, req) => {
   // WS 心跳状态初始化：pong 回应会刷新 isAlive；连续两轮无 pong 由启动区定时器 terminate
@@ -2718,7 +2991,7 @@ wss.on('connection', (ws, req) => {
       return wsSend(ws, { type: 'error', message: 'Not authenticated' });
     }
 
-    // WS 客户端→服务端消息分发（auth 单独分支 + 34 个 switch case）。
+    // WS 客户端→服务端消息分发（auth 单独分支 + switch 分发）。
     // 完整清单与契约见 docs/PROTOCOL.md "客户端 → 服务端"。
     // /goal 通过正则排除走 handleMessage 独立路径，详见 docs/RUNTIME.md "/goal 多轮自治"。
     switch (msg.type) {
@@ -2752,6 +3025,9 @@ wss.on('connection', (ws, req) => {
         break;
       case 'detach_view':
         handleDetachView(ws);
+        break;
+      case 'attach_view':
+        handleAttachView(ws, msg.sessionId);
         break;
       case 'get_notify_config':
         wsSend(ws, { type: 'notify_config', config: getNotifyConfigMasked() });
@@ -2852,22 +3128,16 @@ function handleSaveNotifyConfig(ws, newConfig) {
     return wsSend(ws, { type: 'error', message: '无效的通知配置' });
   }
   const current = loadNotifyConfig();
-  // Merge: only update fields that are not masked (contain ****)
+  // Merge: keep existing secrets if masked or empty
   const merged = { provider: newConfig.provider };
-  // pushplus
-  merged.pushplus = { token: (newConfig.pushplus?.token && !newConfig.pushplus.token.includes('****')) ? newConfig.pushplus.token : current.pushplus?.token || '' };
-  // telegram
+  merged.pushplus = { token: mergeMaskedSecret(newConfig.pushplus?.token, current.pushplus?.token || '', { keepOnEmpty: true }) };
   merged.telegram = {
-    botToken: (newConfig.telegram?.botToken && !newConfig.telegram.botToken.includes('****')) ? newConfig.telegram.botToken : current.telegram?.botToken || '',
+    botToken: mergeMaskedSecret(newConfig.telegram?.botToken, current.telegram?.botToken || '', { keepOnEmpty: true }),
     chatId: newConfig.telegram?.chatId !== undefined ? newConfig.telegram.chatId : current.telegram?.chatId || '',
   };
-  // serverchan
-  merged.serverchan = { sendKey: (newConfig.serverchan?.sendKey && !newConfig.serverchan.sendKey.includes('****')) ? newConfig.serverchan.sendKey : current.serverchan?.sendKey || '' };
-  // feishu
-  merged.feishu = { webhook: (newConfig.feishu?.webhook && !newConfig.feishu.webhook.includes('****')) ? newConfig.feishu.webhook : current.feishu?.webhook || '' };
-  // qqbot
-  merged.qqbot = { qmsgKey: (newConfig.qqbot?.qmsgKey && !newConfig.qqbot.qmsgKey.includes('****')) ? newConfig.qqbot.qmsgKey : current.qqbot?.qmsgKey || '' };
-  // summary
+  merged.serverchan = { sendKey: mergeMaskedSecret(newConfig.serverchan?.sendKey, current.serverchan?.sendKey || '', { keepOnEmpty: true }) };
+  merged.feishu = { webhook: mergeMaskedSecret(newConfig.feishu?.webhook, current.feishu?.webhook || '', { keepOnEmpty: true }) };
+  merged.qqbot = { qmsgKey: mergeMaskedSecret(newConfig.qqbot?.qmsgKey, current.qqbot?.qmsgKey || '', { keepOnEmpty: true }) };
   const ns = newConfig.summary || {};
   const cs = current.summary || {};
   merged.summary = {
@@ -2875,7 +3145,7 @@ function handleSaveNotifyConfig(ws, newConfig) {
     trigger: ['background', 'always'].includes(ns.trigger) ? ns.trigger : (cs.trigger || 'background'),
     apiSource: ['claude', 'codex', 'agy', 'custom'].includes(ns.apiSource) ? ns.apiSource : (cs.apiSource || 'claude'),
     apiBase: ns.apiBase !== undefined ? ns.apiBase : (cs.apiBase || ''),
-    apiKey: (ns.apiKey && !ns.apiKey.includes('****')) ? ns.apiKey : (cs.apiKey || ''),
+    apiKey: mergeMaskedSecret(ns.apiKey, cs.apiKey || '', { keepOnEmpty: true }),
     model: ns.model !== undefined ? ns.model : (cs.model || ''),
   };
 
@@ -2921,6 +3191,8 @@ function handleChangePassword(ws, msg, currentToken) {
   for (const [digest, rec] of tokenMap) {
     tokenMemory.set(digest, { record: rec, lastActive: Date.now() });
   }
+  tokenDirty = false;
+  tokenDiskMtimeMs = getTokensFileMtimeMs();
   authConfig = newHash;
   // 踢掉所有其他已认证连接：已建立的 WS 即使 token 失效，认证位仍开着，必须主动 close
   // 客户端会自动重连，重连时旧 token 已失效 → session_expired → 跳登录页
@@ -2946,18 +3218,18 @@ function handleSaveModelConfig(ws, newConfig) {
     mode: newConfig.mode,
     activeTemplate: newConfig.activeTemplate || '',
     templates: [],
-    localSnapshot: newConfig.localSnapshot || current.localSnapshot || {},
+    localSnapshot: mergeLocalSnapshot(newConfig.localSnapshot, current.localSnapshot),
   };
 
-  // Merge templates: keep existing secrets if masked
+  // Merge templates: keep existing secrets if masked (including across rename via originalName / mask lookup)
   const newTemplates = Array.isArray(newConfig.templates) ? newConfig.templates : [];
   const oldTemplates = Array.isArray(current.templates) ? current.templates : [];
   for (const nt of newTemplates) {
     if (!nt.name || !nt.name.trim()) continue;
-    const old = oldTemplates.find(t => t.name === nt.name);
+    const old = findMatchingNamedEntry(oldTemplates, nt);
     merged.templates.push({
       name: nt.name.trim(),
-      apiKey: (nt.apiKey && !nt.apiKey.includes('****')) ? nt.apiKey : (old?.apiKey || ''),
+      apiKey: mergeMaskedSecret(nt.apiKey, old?.apiKey || '', { keepOnEmpty: true }),
       apiBase: nt.apiBase || '',
       defaultModel: nt.defaultModel || '',
       opusModel: nt.opusModel || '',
@@ -2973,10 +3245,12 @@ function handleSaveModelConfig(ws, newConfig) {
   MODEL_MAP.sonnet = 'claude-sonnet-4-6';
   MODEL_MAP.haiku = 'claude-haiku-4-5-20251001';
   applyModelConfig();
-  // custom mode: write to ~/.claude/settings.json immediately on save
+  // custom mode: 仅写入 cc-web 私有的 0600 isolated settings 文件，不再覆盖本机 ~/.claude/settings.json
   if (merged.mode === 'custom' && merged.activeTemplate) {
     const tpl = merged.templates.find(t => t.name === merged.activeTemplate);
-    if (tpl) applyCustomTemplateToSettings(tpl);
+    if (tpl) {
+      try { prepareClaudeCustomSettingsFile(tpl); } catch {}
+    }
   }
 
   // Remap ALL Claude sessions' model to current runtime MODEL_MAP values.
@@ -3004,9 +3278,7 @@ function handleSaveModelConfig(ws, newConfig) {
     if (tpl.haikuModel) modelToTier.set(tpl.haikuModel, 'haiku');
   }
   try {
-    for (const file of fs.readdirSync(SESSIONS_DIR)) {
-      if (!file.endsWith('.json')) continue;
-      const sessionId = file.slice(0, -5);
+    for (const sessionId of sessionIndex.idsByAgent('claude')) {
       try {
         const session = loadSession(sessionId);
         if (!session?.model || !isClaudeSession(session)) continue;
@@ -3036,7 +3308,7 @@ function handleSaveCodexConfig(ws, newConfig) {
   for (const profile of newProfiles) {
     const name = String(profile?.name || '').trim();
     if (!name) continue;
-    const old = oldProfiles.find((item) => item.name === name);
+    const old = findMatchingNamedEntry(oldProfiles, profile);
     const rawApiKey = String(profile?.apiKey || '');
     const rawModel = String(profile?.model || '').trim();
     const mergedModel = rawModel || String(old?.model || '').trim();
@@ -3044,7 +3316,7 @@ function handleSaveCodexConfig(ws, newConfig) {
     const mergedModelsSource = incomingModels && incomingModels.length > 0 ? incomingModels : old?.models;
     mergedProfiles.push({
       name,
-      apiKey: rawApiKey && !rawApiKey.includes('****') ? rawApiKey : (old?.apiKey || ''),
+      apiKey: mergeMaskedSecret(rawApiKey, old?.apiKey || '', { keepOnEmpty: true }),
       apiBase: String(profile?.apiBase || '').trim(),
       model: mergedModel,
       models: normalizeCodexModelList(
@@ -3061,7 +3333,7 @@ function handleSaveCodexConfig(ws, newConfig) {
     enableSearch: false,
     supportsSearch: false,
     storedEnableSearch: requestedSearch,
-    localSnapshot: newConfig.localSnapshot || current.localSnapshot || {},
+    localSnapshot: mergeLocalSnapshot(newConfig.localSnapshot, current.localSnapshot),
   };
   if (merged.mode === 'custom' && merged.profiles.length > 0 && !merged.profiles.some((profile) => profile.name === merged.activeProfile)) {
     merged.activeProfile = merged.profiles[0].name;
@@ -3070,12 +3342,11 @@ function handleSaveCodexConfig(ws, newConfig) {
   const nextDefaultModel = resolveDefaultCodexModel();
   if (nextDefaultModel) {
     try {
-      for (const file of fs.readdirSync(SESSIONS_DIR)) {
-        if (!file.endsWith('.json')) continue;
-        const sessionId = file.slice(0, -5);
+      for (const sessionId of sessionIndex.idsByAgent('codex')) {
         try {
           const session = loadSession(sessionId);
           if (!session || getSessionAgent(session) !== 'codex') continue;
+          if (session.model === nextDefaultModel) continue;
           session.model = nextDefaultModel;
           // 模型重映射不改 updated（保存配置不应刷新会话"最后活跃时间"，与 Claude 侧重映射一致）
           saveSession(session);
@@ -3111,21 +3382,16 @@ function handleSaveAgyConfig(ws, newConfig) {
   for (const tpl of newTemplates) {
     const name = String(tpl?.name || '').trim();
     if (!name) continue;
-    const prevName = String(tpl?.originalName || '').trim();
     const apiBase = String(tpl?.apiBase || '').trim();
     const rawApiKey = String(tpl?.apiKey || '');
-    // 重命名模板时仍可通过 originalName 或同掩码+apiBase 找回磁盘上的原始 API Key，防止静默清空
-    const old = oldTemplates.find((item) => item.name === name)
-      || (prevName && oldTemplates.find((item) => item.name === prevName))
-      || (rawApiKey.includes('****') && oldTemplates.find((item) => maskSecret(item.apiKey) === rawApiKey && item.apiBase === apiBase))
-      || null;
+    const old = findMatchingNamedEntry(oldTemplates, tpl);
     const defaultModel = String(tpl?.defaultModel || '').trim();
     if (defaultModel && !/^gemini/i.test(defaultModel)) {
       return wsSend(ws, { type: 'error', message: `模板「${name}」的默认模型 ${defaultModel} 不是 gemini 系列，agy 只支持 gemini 系列模型（如 gemini-2.5-pro）。` });
     }
     mergedTemplates.push({
       name,
-      apiKey: rawApiKey && !rawApiKey.includes('****') ? rawApiKey : (old?.apiKey || ''),
+      apiKey: mergeMaskedSecret(rawApiKey, old?.apiKey || '', { keepOnEmpty: true }),
       apiBase,
       defaultModel,
     });
@@ -3154,36 +3420,37 @@ function handleSaveAgyConfig(ws, newConfig) {
 
 // === Local Config Snapshot Handlers ===
 function handleReadClaudeLocalConfig(ws) {
-  let settings = {};
-  let sourceFound = false;
-  try {
-    if (fs.existsSync(CLAUDE_SETTINGS_PATH)) {
-      settings = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS_PATH, 'utf8'));
-      sourceFound = true;
-    }
-  } catch {}
-  const env = settings.env || {};
-  const config = {
-    apiKey: env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || '',
-    apiBase: env.ANTHROPIC_BASE_URL || '',
-    defaultModel: env.ANTHROPIC_MODEL || '',
-    opusModel: env.ANTHROPIC_DEFAULT_OPUS_MODEL || '',
-    sonnetModel: env.ANTHROPIC_DEFAULT_SONNET_MODEL || '',
-    haikuModel: env.ANTHROPIC_DEFAULT_HAIKU_MODEL || '',
-  };
-  wsSend(ws, { type: 'claude_local_config', config, sourceFound });
+  const { config, sourceFound } = readClaudeLocalConfigSnapshot();
+  wsSend(ws, {
+    type: 'claude_local_config',
+    config: maskSnapshotSecret(config),
+    sourceFound,
+  });
 }
 
 function handleReadCodexLocalConfig(ws) {
   const { config, sourceFound, hasApiKey } = readCodexLocalConfigSnapshot();
-  const result = { type: 'codex_local_config', config, sourceFound, hasApiKey };
+  const result = {
+    type: 'codex_local_config',
+    config: maskSnapshotSecret(config),
+    sourceFound,
+    hasApiKey,
+  };
   if (!hasApiKey) result.warning = '本机使用登录态认证，未检测到 API Key';
   wsSend(ws, result);
 }
 
 function handleSaveLocalSnapshot(ws, msg) {
   const config = loadModelConfig();
-  config.localSnapshot = msg.snapshot || {};
+  // 服务端直接从 ~/.claude/settings.json 抓取真实快照，绝不依赖前端回传明文或掩码密钥
+  const { config: diskSnapshot, sourceFound } = readClaudeLocalConfigSnapshot();
+  if (sourceFound && (diskSnapshot.apiKey || diskSnapshot.apiBase || diskSnapshot.defaultModel)) {
+    config.localSnapshot = diskSnapshot;
+  } else if (msg?.snapshot && typeof msg.snapshot === 'object') {
+    config.localSnapshot = mergeLocalSnapshot(msg.snapshot, config.localSnapshot);
+  } else {
+    config.localSnapshot = {};
+  }
   saveModelConfig(config);
   wsSend(ws, { type: 'model_config', config: getModelConfigMasked() });
   wsSend(ws, { type: 'system_message', message: '本地配置快照已保存' });
@@ -3302,19 +3569,23 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
   let session = sessionId ? loadSession(sessionId) : null;
   const agent = session ? getSessionAgent(session) : normalizeAgent(fallbackAgent);
 
-  // 带任务指令的命令（/github /cf /ssh /loop）留痕到会话历史：命令后跟用户的具体任务，
-  // 不显示会造成回看时无法理解。/goal 走普通消息路径已留痕；纯命令（/clear /compact 等）不留。
-  if (session && /^(?:\/github|\/cf|\/ssh|\/loop)$/.test(cmd)) {
+  // 带任务指令的命令（/github /cf /ssh /loop）在校验通过后再留痕到会话历史，
+  // 避免参数无效或任务正忙被拒的废命令污染聊天记录。
+  const recordSlashUserMessage = () => {
+    if (!session) return;
     session.messages.push({ role: 'user', content: text, timestamp: new Date().toISOString() });
     session.updated = new Date().toISOString();
     saveSession(session);
-  }
+  };
 
   switch (cmd) {
     case '/clear': {
       if (session) {
         stopSessionLoop(session.id);
         session.loop = null;
+        pendingSlashCommands.delete(sessionId);
+        pendingCompactRetries.delete(sessionId);
+        preemptCompactGuard.delete(sessionId);
         if (activeProcesses.has(sessionId)) {
           const entry = activeProcesses.get(sessionId);
           killProcess(entry.pid);
@@ -3323,24 +3594,12 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
           cleanRunDir(sessionId);
         }
         session.messages = [];
+        session.contextUsage = null;
+        session.totalCost = 0;
         clearRuntimeSessionId(session);
         session.updated = new Date().toISOString();
         saveSession(session);
-        wsSend(ws, {
-          type: 'session_info',
-          sessionId: session.id,
-          messages: [],
-          title: session.title,
-          mode: session.permissionMode || 'yolo',
-          model: sessionModelLabel(session),
-          agent: getSessionAgent(session),
-          cwd: session.cwd || null,
-          totalCost: session.totalCost || 0,
-          contextUsage: session.contextUsage || null,
-          taskMode: session.taskMode || 'local',
-          sshHostId: session.sshHostId || '',
-          remoteCwd: session.remoteCwd || '',
-        });
+        sendSessionInfo(ws, session, { isRunning: false });
       }
       wsSend(ws, { type: 'system_message', message: '会话已清除，上下文已重置。' });
       break;
@@ -3356,8 +3615,7 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         const wasActive = !!session.loop;
         stopSessionLoop(session.id);
         session.loop = null;
-        session.updated = new Date().toISOString();
-        saveSession(session);
+        recordSlashUserMessage();
         wsSend(ws, { type: 'system_message', message: wasActive ? '已停止当前会话的 /loop。' : '当前会话没有运行中的 /loop。' });
         break;
       }
@@ -3372,8 +3630,7 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         prompt,
         nextRunAt: new Date(Date.now() + intervalMs).toISOString(),
       };
-      session.updated = new Date().toISOString();
-      saveSession(session);
+      recordSlashUserMessage();
       scheduleSessionLoop(session.id);
       wsSend(ws, { type: 'system_message', message: `已设置 /loop：每 ${formatLoopInterval(intervalMs)} 执行一次“${prompt}”。任务运行中时会跳过本轮；用 /loop off 停止。` });
       break;
@@ -3462,11 +3719,7 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
       if (!runtimeId) {
         wsSend(ws, {
           type: 'system_message',
-          message: agent === 'codex'
-            ? '当前会话尚未建立 Codex 上下文，暂时无需压缩。'
-            : agent === 'agy'
-              ? '当前会话尚未建立 Antigravity 上下文，暂时无需压缩。'
-              : '当前会话尚未建立 Claude 上下文，暂时无需压缩。',
+          message: getAgentDescriptor(agent).compactMissingContext,
         });
         break;
       }
@@ -3510,6 +3763,7 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         break;
       }
       const ghArgs = parts.slice(1).join(' ').trim() || '列出所有可用仓库';
+      recordSlashUserMessage();
       const ghPrompt = [
         '[系统指令]',
         '用户请求执行 GitHub 相关操作。请按以下步骤执行：',
@@ -3540,6 +3794,7 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         break;
       }
       const sshArgs = parts.slice(1).join(' ').trim() || '列出所有可用主机';
+      recordSlashUserMessage();
       const sshPrompt = [
         '[系统指令]',
         '用户请求执行 SSH 远程操作。请按以下步骤执行：',
@@ -3586,11 +3841,12 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         break;
       }
       const zoneList = (devConfig.cloudflare?.zones || []).map(z => `- ${z.name}${z.notes ? `（${z.notes}）` : ''}`).join('\n') || '（未配置域名）';
+      recordSlashUserMessage();
       const cfPrompt = [
         '[系统指令]',
         '用户请求执行 Cloudflare 相关操作。请按以下配置与说明执行：',
-        '1. API 端点: https://api.cloudflare.com/client/v4',
-        `2. 认证方式: HTTP Header "Authorization: Bearer ${cfToken}"（可用 curl 调用）`,
+        `1. 使用 Read 工具读取 ${DEV_CONFIG_PATH} 中的 cloudflare.apiToken（Bearer 认证）和 cloudflare.zones`,
+        '2. API 端点: https://api.cloudflare.com/client/v4（HTTP Header "Authorization: Bearer <token>"，可用 curl 调用）',
         '3. 常用能力: zones 列表查询（GET /zones）、DNS 记录查询与增改（GET/POST/PUT /zones/{zone_id}/dns_records）、缓存清理、WAF/规则等',
         '4. 根据用户的自然语言指令匹配对应的域名（zones 配置见下方，可用 GET /zones 查询 zone_id）',
         '5. 严格禁止在回复中打印、回显或引用 API Token 的完整内容',
@@ -3718,27 +3974,9 @@ function handleNewSession(ws, msg) {
     remoteCwd: taskMode === 'remote' ? remoteCwd : '',
   };
   saveSession(session);
-  wsSessionMap.set(ws, id);
-  wsSend(ws, {
-    type: 'session_info',
-    sessionId: id,
-    messages: [],
-    title: session.title,
-    mode: session.permissionMode,
-    model: sessionModelLabel(session),
-    agent,
-    cwd: session.cwd,
-    totalCost: 0,
-    contextUsage: session.contextUsage,
-    updated: session.updated,
-    hasUnread: false,
-    historyPending: false,
-    isRunning: false,
-    taskMode: session.taskMode,
-    sshHostId: session.sshHostId,
-    remoteCwd: session.remoteCwd,
-  });
-  sendSessionList(ws);
+  setWsViewingSession(ws, id);
+  sendSessionInfo(ws, session, { isRunning: false });
+  broadcastSessionList();
 
   // Inject initial prompt for remote sessions
   if (taskMode === 'remote' && hostInfo) {
@@ -3786,68 +4024,40 @@ function handleLoadSession(ws, sessionId) {
   if (!activeProcesses.has(sessionId) && refreshSessionContextUsageFromDisk(session)) {
     sessionMutated = true;
   }
-  if (sessionMutated) saveSession(session);
-  const { recentMessages, olderChunks } = splitHistoryMessages(session.messages);
-  const effectiveCwd = session.cwd || activeProcesses.get(sessionId)?.cwd || null;
-
-  // Detach ws from any previous session's process
-  for (const [, entry] of activeProcesses) {
-    if (entry.ws === ws) entry.ws = null;
-  }
-
-  wsSessionMap.set(ws, sessionId);
-
-  // Read and clear unread flag
   const hadUnread = !!session.hasUnread;
   if (session.hasUnread) {
     session.hasUnread = false;
-    saveSession(session);
+    sessionMutated = true;
   }
+  if (sessionMutated) saveSession(session);
+  const effectiveCwd = session.cwd || activeProcesses.get(sessionId)?.cwd || null;
 
-  wsSend(ws, {
-    type: 'session_info',
-    sessionId: session.id,
-    messages: recentMessages,
-    title: session.title,
-    mode: session.permissionMode || 'yolo',
-    model: sessionModelLabel(session),
-    agent: getSessionAgent(session),
+  setWsViewingSession(ws, sessionId);
+
+  const liveEntry = activeProcesses.get(sessionId);
+  const effectiveContextUsage = liveEntry && liveEntry.contextUsageDirty
+    ? liveEntry.contextUsage
+    : (session.contextUsage || null);
+
+  // 断线补齐数据源：运行中任务的实时全量输出（内存 fullText，尚未落盘）。
+  // undefined 时 JSON.stringify 自动省略该键，无任务的 load_session 行为与旧版完全一致
+  sendSessionInfo(ws, session, {
+    chunkHistory: true,
     hasUnread: hadUnread,
-    cwd: effectiveCwd,
-    totalCost: session.totalCost || 0,
-    contextUsage: session.contextUsage || null,
-    historyTotal: session.messages.length,
-    historyBuffered: recentMessages.length,
-    historyPending: olderChunks.length > 0,
-    updated: session.updated,
+    cwdOverride: effectiveCwd,
+    contextUsageOverride: effectiveContextUsage,
     isRunning: activeProcesses.has(sessionId),
-    // 断线补齐数据源：运行中任务的实时全量输出（内存 fullText，尚未落盘）。
-    // undefined 时 JSON.stringify 自动省略该键，无任务的 load_session 行为与旧版完全一致
-    activeOutput: activeProcesses.has(sessionId) ? (activeProcesses.get(sessionId).fullText || '') : undefined,
-    taskMode: session.taskMode || 'local',
-    sshHostId: session.sshHostId || '',
-    remoteCwd: session.remoteCwd || '',
+    activeOutput: liveEntry ? (liveEntry.fullText || '') : undefined,
   });
 
-  if (olderChunks.length > 0) {
-    olderChunks.forEach((chunk, index) => {
-      wsSend(ws, {
-        type: 'session_history_chunk',
-        sessionId: session.id,
-        messages: chunk,
-        remaining: Math.max(0, olderChunks.length - index - 1),
-      });
-    });
-  }
-
-  // Resume streaming if process is still active
+  // Resume streaming if process is still active (支持多客户端同时观看同一运行中会话)
   if (activeProcesses.has(sessionId)) {
     const entry = activeProcesses.get(sessionId);
-    entry.ws = ws;
     entry.wsDisconnectTime = null; // clear disconnect marker
     plog('INFO', 'ws_resume_attach', {
       sessionId: sessionId.slice(0, 8),
       pid: entry.pid,
+      viewers: getSessionViewers(sessionId).length,
       responseLen: (entry.fullText || '').length,
     });
     wsSend(ws, {
@@ -3857,6 +4067,17 @@ function handleLoadSession(ws, sessionId) {
       toolCalls: entry.toolCalls || [],
     });
   }
+}
+
+let sqlite3AvailableCache = null;
+function isSqlite3Available() {
+  if (sqlite3AvailableCache !== null) return sqlite3AvailableCache;
+  try {
+    sqlite3AvailableCache = spawnSync('sqlite3', ['-version'], { stdio: 'ignore' }).status === 0;
+  } catch {
+    sqlite3AvailableCache = false;
+  }
+  return sqlite3AvailableCache;
 }
 
 function sqlQuote(value) {
@@ -3885,11 +4106,20 @@ function deleteCodexLocalSession(session) {
       if (filePath.includes(threadId)) rolloutPaths.add(path.resolve(filePath));
     }
   } catch {}
+  if (session.codexHomeDir && isPathInsideDir(session.codexHomeDir, CODEX_PROFILE_HOME_ROOT)) {
+    try {
+      for (const filePath of walkJsonlFiles(path.join(session.codexHomeDir, 'sessions'))) {
+        if (filePath.includes(threadId)) rolloutPaths.add(path.resolve(filePath));
+      }
+    } catch {}
+  }
 
   let removedFiles = 0;
   for (const filePath of rolloutPaths) {
     try {
-      if (filePath.startsWith(CODEX_SESSIONS_DIR) && fs.existsSync(filePath)) {
+      const allowed = isPathInsideDir(filePath, CODEX_SESSIONS_DIR)
+        || isPathInsideDir(filePath, CODEX_PROFILE_HOME_ROOT);
+      if (allowed && fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
         removedFiles++;
       }
@@ -3898,8 +4128,7 @@ function deleteCodexLocalSession(session) {
 
   let removedDbRows = false;
   try {
-    const sqlitePath = spawnSync('sqlite3', ['-version'], { stdio: 'ignore' });
-    if (sqlitePath.status === 0) {
+    if (isSqlite3Available()) {
       const quotedThreadId = sqlQuote(threadId);
       const stateSql = [
         'PRAGMA foreign_keys = ON;',
@@ -3908,8 +4137,10 @@ function deleteCodexLocalSession(session) {
         `DELETE FROM logs WHERE thread_id = ${quotedThreadId};`,
         `DELETE FROM threads WHERE id = ${quotedThreadId};`,
       ].join(' ');
-      const stateResult = spawnSync('sqlite3', [CODEX_STATE_DB_PATH, stateSql], { stdio: 'ignore' });
-      if (stateResult.status === 0) removedDbRows = true;
+      if (fs.existsSync(CODEX_STATE_DB_PATH)) {
+        const stateResult = spawnSync('sqlite3', [CODEX_STATE_DB_PATH, stateSql], { stdio: 'ignore' });
+        if (stateResult.status === 0) removedDbRows = true;
+      }
 
       if (fs.existsSync(CODEX_LOG_DB_PATH)) {
         spawnSync('sqlite3', [CODEX_LOG_DB_PATH, `DELETE FROM logs WHERE thread_id = ${quotedThreadId};`], { stdio: 'ignore' });
@@ -3923,6 +4154,7 @@ function deleteCodexLocalSession(session) {
 // 单会话删除的完整清理逻辑（handleDeleteSession 与 group_delete 共用，语义必须保持一致）：
 // 清 pending 状态 → 杀运行中进程并给查看端发 done → 清 run 目录 → 删 json/附件 → 删本地 CLI 历史
 function deleteSessionCleanup(sessionId) {
+  stopSessionLoop(sessionId);
   pendingSlashCommands.delete(sessionId);
   pendingCompactRetries.delete(sessionId);
   preemptCompactGuard.delete(sessionId);
@@ -3931,7 +4163,7 @@ function deleteSessionCleanup(sessionId) {
     try { killProcess(entry.pid); } catch {}
     if (entry.tailer) entry.tailer.stop();
     activeProcesses.delete(sessionId);
-    if (entry.ws) wsSend(entry.ws, { type: 'done', sessionId });
+    broadcastToSession(sessionId, { type: 'done', sessionId });
   }
   cleanRunDir(sessionId);
   const p = sessionPath(sessionId);
@@ -3941,8 +4173,19 @@ function deleteSessionCleanup(sessionId) {
     removeAttachmentById(attachmentId);
   }
   if (fs.existsSync(p)) fs.unlinkSync(p);
+  sessionIndex.remove(sessionId);
   if (sessionAgent === 'codex') {
     const result = deleteCodexLocalSession(session);
+    // 清理历史 per-session 隔离目录（不再创建新 per-session 目录；per-profile 目录由多会话共享不随单会话删除）
+    try {
+      const legacyDir = path.join(CODEX_SESSION_HOME_ROOT, sanitizeId(sessionId));
+      if (isPathInsideDir(legacyDir, CODEX_SESSION_HOME_ROOT) && fs.existsSync(legacyDir)) {
+        fs.rmSync(legacyDir, { recursive: true, force: true });
+      }
+      if (session?.codexHomeDir && isPathInsideDir(session.codexHomeDir, CODEX_SESSION_HOME_ROOT) && fs.existsSync(session.codexHomeDir)) {
+        fs.rmSync(session.codexHomeDir, { recursive: true, force: true });
+      }
+    } catch {}
     plog('INFO', 'codex_local_session_deleted', {
       sessionId: sessionId.slice(0, 8),
       threadId: session?.codexThreadId || null,
@@ -3959,7 +4202,7 @@ function deleteSessionCleanup(sessionId) {
 function handleDeleteSession(ws, sessionId) {
   try {
     deleteSessionCleanup(sessionId);
-    sendSessionList(ws);
+    broadcastSessionList();
   } catch {
     wsSend(ws, { type: 'error', message: 'Failed to delete session' });
   }
@@ -3972,7 +4215,7 @@ function handleRenameSession(ws, sessionId, title) {
     session.title = String(title).slice(0, 100);
     session.updated = new Date().toISOString();
     saveSession(session);
-    sendSessionList(ws);
+    broadcastSessionList();
     wsSend(ws, { type: 'session_renamed', sessionId, title: session.title });
   }
 }
@@ -3994,25 +4237,39 @@ function handleRenameSession(ws, sessionId, title) {
 
 function handleDisconnect(ws, wsId) {
   const affectedSessions = [];
-  for (const [sid, entry] of activeProcesses) {
-    if (entry.ws === ws) {
-      entry.ws = null;
+  const prevSid = wsSessionMap.get(ws) || null;
+  wsSessionMap.delete(ws);
+  if (prevSid) {
+    const entry = activeProcesses.get(prevSid);
+    if (entry && getSessionViewers(prevSid).length === 0) {
       entry.wsDisconnectTime = new Date().toISOString();
-      affectedSessions.push({ sessionId: sid.slice(0, 8), pid: entry.pid });
+      affectedSessions.push({ sessionId: prevSid.slice(0, 8), pid: entry.pid });
     }
   }
-  wsSessionMap.delete(ws);
   plog('INFO', 'ws_disconnect', { wsId, activeProcessesAffected: affectedSessions });
 }
 
 function handleDetachView(ws) {
-  for (const [, entry] of activeProcesses) {
-    if (entry.ws === ws) {
-      entry.ws = null;
-      entry.wsDisconnectTime = new Date().toISOString();
-    }
+  setWsViewingSession(ws, null);
+}
+
+// 轻量视图绑定：前端命中强缓存切换会话时无需重传完整历史，仅同步 wsSessionMap，
+// 确保 abort / 实时广播 / 后台未读判定始终与用户当前查看的会话一致。
+// 若该会话恰好已在后台启动运行，顺带补发 resume_generating。
+function handleAttachView(ws, sessionId) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!sid || !sessionIndex.getMeta(sid)) return;
+  setWsViewingSession(ws, sid);
+  const entry = activeProcesses.get(sid);
+  if (entry) {
+    entry.wsDisconnectTime = null;
+    wsSend(ws, {
+      type: 'resume_generating',
+      sessionId: sid,
+      text: entry.fullText || '',
+      toolCalls: entry.toolCalls || [],
+    });
   }
-  wsSessionMap.delete(ws);
 }
 
 function handleAbort(ws) {
@@ -4026,7 +4283,7 @@ function handleAbort(ws) {
   setTimeout(() => {
     killProcess(entry.pid, true);
   }, 3000);
-  // handleProcessComplete will be triggered by the PID monitor
+  // proc.on('exit') 会触发 handleProcessComplete（重启恢复进程由 PID monitor 兜底）
 }
 
 // === Runtime Message Handler ===
@@ -4151,7 +4408,12 @@ function handleMessage(ws, msg, options = {}) {
         wsSend(ws, { type: 'system_message', kind: 'compact', message: '◎ 检测到上下文接近上限，先执行压缩再发送您的消息' });
         // 与 handleProcessComplete 的 auto 分支完全一致的注入方式：
         // reason:'auto' 的重试条目 + kind:'compact' 的 slash 标记 + /compact 走 handleMessage spawn
-        pendingCompactRetries.set(session.id, { text: normalizedText, mode: session.permissionMode || 'yolo', reason: 'auto' });
+        pendingCompactRetries.set(session.id, {
+          text: normalizedText,
+          mode: session.permissionMode || 'yolo',
+          reason: 'auto',
+          alreadyRecordedInHistory: false,
+        });
         pendingSlashCommands.set(session.id, { kind: 'compact' });
         handleMessage(ws, { text: '/compact', sessionId: session.id, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
         return;
@@ -4160,17 +4422,18 @@ function handleMessage(ws, msg, options = {}) {
   }
 
   // 先构建 spawnSpec 完成前置校验：若模板/配置失效直接报错返回，不把被拒消息写进会话历史
-  const spawnSpec = isClaudeSession(session)
-    ? buildClaudeSpawnSpec(session, { attachments: resolvedAttachments })
-    : getSessionAgent(session) === 'codex'
-      ? buildCodexSpawnSpec(session, { attachments: resolvedAttachments })
-      : buildAntigravitySpawnSpec(session, { attachments: resolvedAttachments });
+  const spawnSpec = buildSpawnSpec(session, { attachments: resolvedAttachments });
   if (spawnSpec?.error) {
     return wsSend(ws, { type: 'error', message: spawnSpec.error });
   }
 
   if (!hideInHistory && !/^\/compact(?:\s|$)/i.test(normalizedText) && getRuntimeSessionId(session)) {
-    pendingCompactRetries.set(session.id, { text: normalizedText, mode: session.permissionMode || 'yolo', reason: 'normal' });
+    pendingCompactRetries.set(session.id, {
+      text: normalizedText,
+      mode: session.permissionMode || 'yolo',
+      reason: 'normal',
+      alreadyRecordedInHistory: true,
+    });
   }
 
   if (session.title === 'New Chat' || session.title === 'Untitled') {
@@ -4190,33 +4453,13 @@ function handleMessage(ws, msg, options = {}) {
 
   const currentSessionId = session.id;
 
-  for (const [, entry] of activeProcesses) {
-    if (entry.ws === ws) entry.ws = null;
+  if (ws) {
+    setWsViewingSession(ws, currentSessionId);
   }
-  wsSessionMap.set(ws, currentSessionId);
 
   if (isNewSession) {
-    wsSend(ws, {
-      type: 'session_info',
-      sessionId: currentSessionId,
-      messages: session.messages,
-      title: session.title,
-      mode: session.permissionMode || 'yolo',
-      model: sessionModelLabel(session),
-      agent: getSessionAgent(session),
-      cwd: session.cwd || null,
-      totalCost: session.totalCost || 0,
-      contextUsage: session.contextUsage || null,
-      updated: session.updated,
-      hasUnread: false,
-      historyPending: false,
-      isRunning: false,
-      taskMode: session.taskMode || 'local',
-      sshHostId: session.sshHostId || '',
-      remoteCwd: session.remoteCwd || '',
-    });
+    sendSessionInfo(ws, session, { isRunning: false });
   }
-  sendSessionList(ws);
 
   const codexGoalMatch = getSessionAgent(session) === 'codex'
     ? normalizedText.match(/^\/goal(?:\s+(.+))?$/i)
@@ -4313,8 +4556,8 @@ function handleMessage(ws, msg, options = {}) {
   const errorFd = fs.openSync(errorPath, 'w');
 
   let proc;
+  let stdinSource = null;
   try {
-    let stdinSource;
     if (useStreamJson) {
       // stream-json requires an open pipe (not a closed file) so Claude doesn't exit on EOF
       stdinSource = 'pipe';
@@ -4329,13 +4572,18 @@ function handleMessage(ws, msg, options = {}) {
       windowsHide: true,
     });
     if (useStreamJson) {
+      if (proc.stdin) proc.stdin.on('error', () => {});
       // Write the stream-json message then close stdin so Claude knows input is done
       proc.stdin.write(fs.readFileSync(inputPath));
       proc.stdin.end();
     } else {
       fs.closeSync(stdinSource);
+      stdinSource = null;
     }
   } catch (err) {
+    if (typeof stdinSource === 'number') {
+      try { fs.closeSync(stdinSource); } catch {}
+    }
     fs.closeSync(outputFd);
     fs.closeSync(errorFd);
     cleanRunDir(currentSessionId);
@@ -4347,12 +4595,14 @@ function handleMessage(ws, msg, options = {}) {
   fs.closeSync(outputFd);
   fs.closeSync(errorFd);
 
-  fs.writeFileSync(path.join(dir, 'pid'), String(proc.pid));
+  if (proc.pid) {
+    fs.writeFileSync(path.join(dir, 'pid'), String(proc.pid));
+  }
   proc.unref(); // Process survives Node.js exit
 
   plog('INFO', 'process_spawn', {
     sessionId: currentSessionId.slice(0, 8),
-    pid: proc.pid,
+    pid: proc.pid || null,
     agent: getSessionAgent(session),
     mode: spawnSpec.mode,
     model: session.model || 'default',
@@ -4362,30 +4612,16 @@ function handleMessage(ws, msg, options = {}) {
     args: spawnSpec.args.join(' '),
   });
 
-  // Fast exit detection (while Node.js is running)
-  proc.on('exit', (code, signal) => {
-    plog('INFO', 'process_exit_event', {
-      sessionId: currentSessionId.slice(0, 8),
-      pid: proc.pid,
-      exitCode: code,
-      signal: signal,
-    });
-    // Small delay to ensure file is fully flushed
-    setTimeout(() => {
-      // pid 一致性守卫：300ms 窗口内若收尾已被 pid monitor 等通道执行（entry 已删），
-      // 或该会话已 spawn 新进程，此处必须跳过——否则会错杀新进程的 entry
-      // （吞掉其输出、提前推送 done，表现为任务"瞬间完成且无回复"）
-      const current = activeProcesses.get(currentSessionId);
-      if (current && current.pid === proc.pid) {
-        handleProcessComplete(currentSessionId, code, signal);
-      }
-    }, 300);
-  });
-
   const entry = {
-    pid: proc.pid,
-    ws,
+    pid: proc.pid || null,
+    proc,
+    hasExitListener: true,
+    exitPending: false,
     agent: getSessionAgent(session),
+    model: session.model || null,
+    initialWindowTokens: session.contextUsage?.windowTokens || null,
+    contextUsage: session.contextUsage || null,
+    contextUsageDirty: false,
     cwd: spawnSpec.cwd,
     inputText: spawnText,
     mode: session.permissionMode || 'yolo',
@@ -4402,8 +4638,65 @@ function handleMessage(ws, msg, options = {}) {
     codexRuntimeKey: spawnSpec.codexRuntimeKey || '',
     tailer: null,
   };
+
+  // 捕获异步 spawn 错误（如 ENOENT / EACCES）：Node.js 在二进制缺失时异步 emit 'error' 而非同步 throw，
+  // 必须挂监听避免触发 uncaughtException 打挂整个网关进程。
+  proc.on('error', (err) => {
+    const errMsg = err?.message || String(err);
+    plog('ERROR', 'process_spawn_error', {
+      sessionId: currentSessionId.slice(0, 8),
+      agent: entry.agent,
+      command: spawnSpec.command,
+      error: errMsg,
+    });
+    const current = activeProcesses.get(currentSessionId);
+    if (current === entry) {
+      if (entry.tailer) entry.tailer.stop();
+      activeProcesses.delete(currentSessionId);
+      cleanRunDir(currentSessionId);
+      pendingSlashCommands.delete(currentSessionId);
+      pendingCompactRetries.delete(currentSessionId);
+    }
+    const viewers = getSessionViewers(currentSessionId);
+    const targets = viewers.length > 0 ? viewers : (ws && ws.readyState === 1 ? [ws] : []);
+    if (!entry.errorSent) {
+      entry.errorSent = true;
+      const errPayload = {
+        type: 'error',
+        message: formatRuntimeError(entry.agent, errMsg, { exitCode: null, signal: null }),
+      };
+      for (const target of targets) wsSend(target, errPayload);
+    }
+    for (const target of targets) {
+      wsSend(target, { type: 'done', sessionId: currentSessionId, costUsd: null });
+    }
+    broadcastSessionList();
+  });
+
+  // Fast exit detection (while Node.js is running)
+  proc.on('exit', (code, signal) => {
+    const active = activeProcesses.get(currentSessionId);
+    if (active && active === entry) active.exitPending = true;
+    plog('INFO', 'process_exit_event', {
+      sessionId: currentSessionId.slice(0, 8),
+      pid: proc.pid,
+      exitCode: code,
+      signal: signal,
+    });
+    // Small delay to ensure file is fully flushed
+    setTimeout(() => {
+      // entry 一致性守卫：300ms 窗口内若收尾已被其他通道执行（entry 已删），
+      // 或该会话已 spawn 新进程，此处必须跳过——否则会错杀新进程的 entry
+      // （吞掉其输出、提前推送 done，表现为任务"瞬间完成且无回复"）
+      const current = activeProcesses.get(currentSessionId);
+      if (current && current === entry) {
+        handleProcessComplete(currentSessionId, code, signal);
+      }
+    }, 300);
+  });
+
   activeProcesses.set(currentSessionId, entry);
-  sendSessionList(ws);
+  broadcastSessionList();
 
   // Tail the output file for real-time streaming
   entry.tailer = new FileTailer(outputPath, (line) => {
@@ -4499,9 +4792,15 @@ function refreshSessionContextUsageFromDisk(session) {
       return false;
     }
     const existingWindow = Number(session.contextUsage?.windowTokens);
-    const windowTokens = Number.isInteger(existingWindow) && existingWindow > 0
+    const configuredWindow = resolveClaudeContextWindow();
+    // 若旧快照的 windowTokens 停留在默认 200000，但真实单次请求已超过 200000（如 1M 模型旧会话），
+    // 允许按当前配置窗口或 1M 窗口自愈，避免永久显示 >100% 脏百分比。
+    let windowTokens = Number.isInteger(existingWindow) && existingWindow > 0
       ? existingWindow
-      : resolveClaudeContextWindow();
+      : configuredWindow;
+    if (realTokens > windowTokens && windowTokens === 200000) {
+      windowTokens = configuredWindow > 200000 ? configuredWindow : 1000000;
+    }
     if (
       !session.contextUsage
       || session.contextUsage.contextTokens !== realTokens
@@ -4535,26 +4834,24 @@ function refreshSessionContextUsageFromDisk(session) {
 }
 
 const {
-  buildClaudeSpawnSpec,
-  buildCodexSpawnSpec,
-  buildAntigravitySpawnSpec,
+  getAgentDescriptor,
+  buildSpawnSpec,
   resolveAgyTemplate,
-  processClaudeEvent,
-  processCodexEvent,
-  processAntigravityEvent,
   processRuntimeEvent,
+  formatRuntimeError,
+  isContextLimitError,
 } = createAgentRuntime({
   processEnv: process.env,
   CLAUDE_PATH,
   CODEX_PATH,
   AGY_PATH,
-  MODEL_MAP,
   loadModelConfig,
-  applyCustomTemplateToSettings,
+  prepareClaudeCustomSettingsFile,
   loadCodexConfig,
   prepareCodexCustomRuntime,
   loadAgyConfig,
   wsSend,
+  sendToSession: broadcastToSession,
   truncateObj,
   sanitizeToolInput,
   loadSession,
@@ -4709,9 +5006,8 @@ function parseJsonlToMessages(lines) {
 }
 
 const {
-  parseCodexRolloutLines,
   getCodexRolloutFiles,
-  getImportedCodexThreadIds,
+  readCodexRolloutMeta,
   parseCodexRolloutFile,
 } = createCodexRolloutStore({
   codexSessionsDir: CODEX_SESSIONS_DIR,
@@ -4721,16 +5017,53 @@ const {
 });
 
 function getImportedSessionIds() {
-  const imported = new Set();
+  return sessionIndex.getImportedClaudeSessionIds();
+}
+
+// 快速读取 Claude transcript JSONL 列表元信息（只读文件头部 64KB + mtime，避免弹窗同步解析几十 MB 历史）
+function readClaudeTranscriptMeta(filePath, sessionId) {
+  let fd;
   try {
-    for (const f of fs.readdirSync(SESSIONS_DIR).filter(f => f.endsWith('.json'))) {
-      try {
-        const s = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8'));
-        if (s.claudeSessionId) imported.add(s.claudeSessionId);
-      } catch {}
+    fd = fs.openSync(filePath, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    let title = sessionId.slice(0, 20);
+    let cwd = null;
+    const updatedAt = stat.mtime ? stat.mtime.toISOString() : null;
+    const readLen = Math.min(stat.size, 64 * 1024);
+    if (readLen > 0) {
+      const buf = Buffer.allocUnsafe(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
+      const lines = buf.toString('utf8', 0, bytesRead).split('\n');
+      if (stat.size > readLen) lines.pop();
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+          const e = JSON.parse(t);
+          if (e.type === 'user') {
+            if (!cwd && e.cwd) cwd = e.cwd;
+            const raw = e.message?.content;
+            let text = '';
+            if (typeof raw === 'string') text = raw;
+            else if (Array.isArray(raw)) text = raw.filter((b) => b.type === 'text').map((b) => b.text || '').join('');
+            if (text.trim()) {
+              title = text.trim().slice(0, 80).replace(/\n/g, ' ');
+              if (cwd) break;
+            }
+          }
+        } catch {}
+      }
     }
-  } catch {}
-  return imported;
+    return { title, cwd, updatedAt };
+  } catch {
+    return null;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
 }
 
 function handleListNativeSessions(ws) {
@@ -4748,33 +5081,16 @@ function handleListNativeSessions(ws) {
         for (const f of files) {
           const sessionId = f.replace('.jsonl', '');
           const filePath = path.join(dirPath, f);
-          try {
-            const content = fs.readFileSync(filePath, 'utf8');
-            const lines = content.split('\n');
-            // Find first user message for title
-            let title = sessionId.slice(0, 20);
-            let cwd = null;
-            let updatedAt = null;
-            let lastTs = null;
-            for (const line of lines) {
-              const t = line.trim();
-              if (!t) continue;
-              try {
-                const e = JSON.parse(t);
-                if (e.timestamp) lastTs = e.timestamp;
-                if (e.type === 'user' && !cwd) {
-                  cwd = e.cwd || null;
-                  const raw = e.message?.content;
-                  let text = '';
-                  if (typeof raw === 'string') text = raw;
-                  else if (Array.isArray(raw)) text = raw.filter(b => b.type === 'text').map(b => b.text || '').join('');
-                  if (text.trim()) title = text.trim().slice(0, 80).replace(/\n/g, ' ');
-                }
-              } catch {}
-            }
-            updatedAt = lastTs;
-            sessionItems.push({ sessionId, title, cwd, updatedAt, alreadyImported: imported.has(sessionId) });
-          } catch {}
+          const meta = readClaudeTranscriptMeta(filePath, sessionId);
+          if (meta) {
+            sessionItems.push({
+              sessionId,
+              title: meta.title,
+              cwd: meta.cwd,
+              updatedAt: meta.updatedAt,
+              alreadyImported: imported.has(sessionId),
+            });
+          }
         }
       } catch {}
       if (sessionItems.length > 0) {
@@ -4795,8 +5111,8 @@ function handleImportNativeSession(ws, msg) {
   if (!sessionId || !projectDir) {
     return wsSend(ws, { type: 'error', message: '缺少 sessionId 或 projectDir' });
   }
-  const filePath = path.join(CLAUDE_PROJECTS_DIR, String(projectDir), `${sanitizeId(sessionId)}.jsonl`);
-  if (!filePath.startsWith(CLAUDE_PROJECTS_DIR)) {
+  const filePath = path.resolve(path.join(CLAUDE_PROJECTS_DIR, String(projectDir), `${sanitizeId(sessionId)}.jsonl`));
+  if (!isPathInsideDir(filePath, CLAUDE_PROJECTS_DIR)) {
     return wsSend(ws, { type: 'error', message: '非法路径' });
   }
   let content;
@@ -4807,15 +5123,8 @@ function handleImportNativeSession(ws, msg) {
   const messages = parseJsonlToMessages(lines);
 
   // Find or create cc-web session with this claudeSessionId
-  let existingSession = null;
-  try {
-    for (const f of fs.readdirSync(SESSIONS_DIR).filter(f => f.endsWith('.json'))) {
-      try {
-        const s = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8'));
-        if (s.claudeSessionId === sessionId) { existingSession = s; break; }
-      } catch {}
-    }
-  } catch {}
+  const existingId = sessionIndex.findByClaudeSessionId(sessionId);
+  const existingSession = existingId ? loadSession(existingId) : null;
 
   // Determine title and cwd from messages/raw
   let title = sessionId.slice(0, 20);
@@ -4838,6 +5147,7 @@ function handleImportNativeSession(ws, msg) {
 
   const id = existingSession ? existingSession.id : crypto.randomUUID();
   const session = {
+    ...(existingSession || {}),
     id,
     title,
     created: existingSession?.created || new Date().toISOString(),
@@ -4854,35 +5164,17 @@ function handleImportNativeSession(ws, msg) {
     cwd: cwd || existingSession?.cwd || null,
   };
   saveSession(session);
-  wsSessionMap.set(ws, id);
-  wsSend(ws, {
-    type: 'session_info',
-    sessionId: id,
-    messages: session.messages,
-    title: session.title,
-    mode: session.permissionMode,
-    model: sessionModelLabel(session),
-    agent: getSessionAgent(session),
-    cwd: session.cwd,
-    totalCost: session.totalCost || 0,
-    contextUsage: session.contextUsage || null,
-    updated: session.updated,
-    hasUnread: false,
-    historyPending: false,
-    isRunning: false,
-    taskMode: session.taskMode || 'local',
-    sshHostId: session.sshHostId || '',
-    remoteCwd: session.remoteCwd || '',
-  });
-  sendSessionList(ws);
+  setWsViewingSession(ws, id);
+  sendSessionInfo(ws, session, { chunkHistory: true, isRunning: false });
+  broadcastSessionList();
 }
 
 function handleListCodexSessions(ws) {
-  const imported = getImportedCodexThreadIds();
+  const imported = sessionIndex.getImportedCodexThreadIds();
   const items = [];
   const seen = new Set();
   for (const filePath of getCodexRolloutFiles()) {
-    const parsed = parseCodexRolloutFile(filePath);
+    const parsed = readCodexRolloutMeta(filePath);
     if (!parsed?.meta?.threadId) continue;
     if (seen.has(parsed.meta.threadId)) continue;
     seen.add(parsed.meta.threadId);
@@ -4909,7 +5201,7 @@ function handleImportCodexSession(ws, msg) {
 
   let parsed = null;
   const requestedPath = msg?.rolloutPath ? path.resolve(String(msg.rolloutPath)) : '';
-  if (requestedPath && requestedPath.startsWith(CODEX_SESSIONS_DIR) && fs.existsSync(requestedPath)) {
+  if (requestedPath && isPathInsideDir(requestedPath, CODEX_SESSIONS_DIR) && fs.existsSync(requestedPath)) {
     parsed = parseCodexRolloutFile(requestedPath);
   }
   if (!parsed) {
@@ -4926,18 +5218,12 @@ function handleImportCodexSession(ws, msg) {
     return wsSend(ws, { type: 'error', message: '未找到对应的 Codex 会话文件' });
   }
 
-  let existingSession = null;
-  try {
-    for (const f of fs.readdirSync(SESSIONS_DIR).filter(f => f.endsWith('.json'))) {
-      try {
-        const s = normalizeSession(JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8')));
-        if (s.codexThreadId === threadId) { existingSession = s; break; }
-      } catch {}
-    }
-  } catch {}
+  const existingId = sessionIndex.findByCodexThreadId(threadId);
+  const existingSession = existingId ? loadSession(existingId) : null;
 
   const id = existingSession ? existingSession.id : crypto.randomUUID();
   const session = {
+    ...(existingSession || {}),
     id,
     title: parsed.meta.title || existingSession?.title || threadId.slice(0, 20),
     created: existingSession?.created || new Date().toISOString(),
@@ -4956,27 +5242,9 @@ function handleImportCodexSession(ws, msg) {
   };
 
   saveSession(session);
-  wsSessionMap.set(ws, id);
-  wsSend(ws, {
-    type: 'session_info',
-    sessionId: id,
-    messages: session.messages,
-    title: session.title,
-    mode: session.permissionMode,
-    model: sessionModelLabel(session),
-    agent: getSessionAgent(session),
-    cwd: session.cwd,
-    totalCost: session.totalCost || 0,
-    contextUsage: session.contextUsage || null,
-    updated: session.updated,
-    hasUnread: false,
-    historyPending: false,
-    isRunning: false,
-    taskMode: session.taskMode || 'local',
-    sshHostId: session.sshHostId || '',
-    remoteCwd: session.remoteCwd || '',
-  });
-  sendSessionList(ws);
+  setWsViewingSession(ws, id);
+  sendSessionInfo(ws, session, { chunkHistory: true, isRunning: false });
+  broadcastSessionList();
 }
 
 function handleListCwdSuggestions(ws) {
@@ -5008,11 +5276,13 @@ setInterval(() => {
   const procs = [];
   for (const [sid, entry] of activeProcesses) {
     const alive = isProcessRunning(entry.pid);
+    const viewerCount = getSessionViewers(sid).length;
     procs.push({
       sessionId: sid.slice(0, 8),
       pid: entry.pid,
       alive,
-      wsConnected: !!entry.ws,
+      wsConnected: viewerCount > 0,
+      viewerCount,
       wsDisconnectTime: entry.wsDisconnectTime || null,
       responseLen: (entry.fullText || '').length,
     });
@@ -5060,11 +5330,15 @@ function shutdown(reason, exitCode = 0) {
   }
 }
 
+let listenRetryCount = 0;
+
 function killPortOccupant(port) {
+  if (IS_WIN) return false;
   try {
     const result = require('child_process').execSync(`lsof -ti :${port}`, { encoding: 'utf8' }).trim();
     if (!result) return false;
     for (const pid of result.split('\n').map(Number).filter(Boolean)) {
+      if (pid === process.pid) continue;
       try { process.kill(pid, 'SIGKILL'); } catch {}
     }
     // Wait for port to be released
@@ -5076,14 +5350,15 @@ function killPortOccupant(port) {
       } catch { return true; }
       require('child_process').execSync('sleep 0.2', { stdio: 'ignore' });
     }
-    return true;
+    return false;
   } catch { return false; }
 }
 
 function handleServerListenError(err) {
   if (err && err.code === 'EADDRINUSE') {
-    plog('WARN', 'server_port_in_use_retry', { port: PORT, host: '127.0.0.1' });
-    if (killPortOccupant(PORT)) {
+    plog('WARN', 'server_port_in_use_retry', { port: PORT, host: '127.0.0.1', attempt: listenRetryCount + 1 });
+    if (listenRetryCount < 2 && killPortOccupant(PORT)) {
+      listenRetryCount++;
       try { server.listen(PORT, '127.0.0.1'); } catch {}
       return;
     }

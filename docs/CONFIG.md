@@ -15,18 +15,20 @@
 | `codex.json` | Codex profiles（API key、模型、自定义 CODEX_HOME） |
 | `agy.json` | Antigravity(agy) 独立 API 配置（`activeTemplate` + Gemini 协议模板列表，0600 原子写） |
 | `dev.json` | GitHub token/repos + SSH hosts + Cloudflare API token/zones（供 `/github`、`/ssh`、`/cf` 使用） |
+| `groups.json` | 会话分组定义（`{ groups: [{ id, name, created }] }`） |
+| `banned_ips.json` | 被封 IP + 过期时间戳 |
+| `codex-profile-home/` | Codex 按 profile 隔离的运行时目录（多会话共享同一 profile 环境，含 `config.toml` 与 `sessions/`；历史 `codex-session-home/` 孤儿目录启动时自动回收） |
 
 `dev.json` schema（cloudflare 块，token 下发前端时经 `maskSecret` 掩码，保存时 `****` 值保留旧 token；zones 整体替换、`name` 必填、`id` 自动生成 `z_` + 8 位 hex）：
 
 ```json
 {
   "cloudflare": {
-    "apiToken": "<明文 API Token，仅 /cf 注入 CLI prompt 时使用>",
+    "apiToken": "<明文 API Token，仅在本地 dev.json 保存，/cf 指示 CLI 读取>",
     "zones": [{ "id": "z_1a2b3c4d", "name": "example.com", "notes": "" }]
   }
 }
 ```
-| `banned_ips.json` | 被封 IP + 过期时间戳 |
 
 ## 环境变量
 

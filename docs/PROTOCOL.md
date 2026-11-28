@@ -19,7 +19,8 @@
 | `rename_session` | 重命名会话 |
 | `set_mode` | 切换 permissionMode |
 | `list_sessions` | 拉取会话列表 |
-| `detach_view` | 关闭查看模式 |
+| `detach_view` | 关闭查看模式（清空当前 WS 的 viewing session） |
+| `attach_view { sessionId }` | 轻量视图绑定（前端命中强缓存切换会话时仅同步服务端 `wsSessionMap`，不重传历史消息；若该会话正在运行则补发 `resume_generating`） |
 | `get_notify_config` / `save_notify_config` / `test_notify` | 通知配置 |
 | `change_password` | 改密 |
 | `get_model_config` / `save_model_config` | Claude 模型模板 |
@@ -27,9 +28,9 @@
 | `get_agy_config` / `save_agy_config` | Antigravity(agy) 专属 API 配置（`config/agy.json`，与 claude/codex 独立；首次读取自动从 Claude 模板列表复制首个 gemini 模板初始化；保存走掩码往返合并——apiKey 含 `****` 时保留磁盘原值） |
 | `fetch_models` | 拉取可用模型列表 |
 | `check_update` | 检查版本更新 |
-| `read_claude_local_config` / `read_codex_local_config` | 读本地 CLI 配置 |
-| `save_local_snapshot` / `restore_claude_local_snapshot` | 本地配置快照 |
-| `get_dev_config` / `save_dev_config` | Dev 配置（GitHub/SSH） |
+| `read_claude_local_config` / `read_codex_local_config` | 读本地 CLI 配置（下发前对 API Key 脱敏） |
+| `save_local_snapshot` / `restore_claude_local_snapshot` | 本地配置快照（保存由服务端直读磁盘快照落盘，不经前端透传明文密钥） |
+| `get_dev_config` / `save_dev_config` | Dev 配置（GitHub / SSH / Cloudflare） |
 | `list_native_sessions` / `import_native_session` | Claude 原生会话 |
 | `list_codex_sessions` / `import_codex_session` | Codex 原生会话 |
 | `list_cwd_suggestions` | cwd 建议列表 |
@@ -54,10 +55,10 @@
 | `resume_generating` | 恢复生成态 |
 | `session_renamed` | 重命名通知 |
 | `mode_changed` / `model_changed` | 模式/模型切换通知 |
-| `text_delta` | 文本流增量（**经 DOMPurify sanitize 后注入 DOM**，详见 [ARCHITECTURE.md](./ARCHITECTURE.md)） |
-| `tool_start` / `tool_end` | 工具调用起止 |
-| `cost` | 美元成本更新（v1.6.0 起前端不再显示美元，仅内部累计） |
-| `usage` | 上下文窗口水位快照 `{ sessionId, contextTokens, windowTokens }`（单事件，不累计）。`sessionId` 标识水位所属会话，前端仅在该值与当前查看会话一致时采纳（多会话并发防串染）。Claude 取 result 事件 `usage` 的 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`（Anthropic 并列口径），Codex 取 `turn.completed` `usage` 的 `input_tokens`（OpenAI 包含口径：`cached_input_tokens` 是 `input_tokens` 的子集，不重复相加）；窗口大小按两 CLI 自身配置解析（Claude 读 `~/.claude/settings.json` 的 `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS`，Codex 读 `~/.codex/config.toml` 顶层 `model_context_window`），缺省 200K / 272K |
+| `text_delta` | 文本流增量（携带 `sessionId` 防跨会话串染，**经 DOMPurify sanitize 后增量分块注入 DOM**，详见 [ARCHITECTURE.md](./ARCHITECTURE.md)） |
+| `tool_start` / `tool_end` | 工具调用起止（携带 `sessionId`） |
+| `cost` | 美元成本更新（v1.6.0 起前端不再显示美元且不触发缓存克隆） |
+| `usage` | 上下文窗口水位快照 `{ sessionId, contextTokens, windowTokens }`（或压缩清空 `{ sessionId, contextUsage: null }`，单事件不累计）。`sessionId` 标识水位所属会话，前端仅在该值与当前查看会话一致时采纳（多会话并发防串染）。Claude 优先取原生 transcript JSONL 最后有效主线 assistant / `compact_boundary.postTokens`（窗口优先 `result.modelUsage[model].contextWindow`）；Codex 优先取 rollout JSONL 最后一条 `token_count` 的 `last_token_usage.input_tokens` 与 `model_context_window`；Antigravity(agy) 取每步 `agent_response DONE` 的 `input + cache_read`（窗口 1M） |
 | `done` | 生成完成 |
 | `background_done` | 后台完成（推送通知触发） |
 | `notify_config` / `notify_test_result` | 通知配置回执 |
@@ -100,7 +101,7 @@ server: cost / usage
 server: done | background_done
 ```
 
-事件归一化在 `lib/agent-runtime.js`（`processClaudeEvent` / `processCodexEvent`），统一为上表 6 类。
+事件归一化在 `lib/agent-runtime.js`（`processClaudeEvent` / `processCodexEvent` / `processAntigravityEvent`），统一输出 `text_delta` / `tool_start` / `tool_end` / `cost` / `usage` / `system_message`；`done` / `background_done` 由 `server.js` 进程收尾发出。
 
 ### `system_message` 压缩提示示例
 
@@ -163,7 +164,7 @@ compact 相关提示（`kind: 'compact'`，走已有 system_message 默认渲染
   - 两者皆非 → `415` 拒绝
 - `kind='file'` 的发送链路：附件复制到会话 cwd（basename sanitize + 重名 `-1/-2` 序号），prompt 末尾追加每文件一行「已保存至 <绝对路径>」说明（SSH remote 会话额外提示可 scp 到 remoteCwd；复制失败降级为附件库本地路径，7 天 TTL）
 - 落盘：`sessions/_attachments/<uuid>.<ext>`（数据文件）+ `sessions/_attachments/<uuid>.json`（元数据，含 `kind: 'image' | 'file'`）
-- 返回：`{ ok, id, kind, filename, ... }`
+- 返回：`{ ok: true, attachment: { id, kind, filename, mime, size, createdAt, expiresAt, storageState } }`
 
 **删除**：`DELETE /api/attachments/:id` → 移除数据文件 + 元数据文件。
 
@@ -193,7 +194,7 @@ compact 相关提示（`kind: 'compact'`，走已有 system_message 默认渲染
 | `/loop <间隔> <提示>` | 定期执行提示；支持 `s`、`m`、`h`（1 秒–24 小时） |
 | `/github` | 注入 GitHub repos 上下文（来自 dev.json） |
 | `/ssh` | 注入 SSH hosts 上下文（来自 dev.json） |
-| `/cf [指令]` | 注入 Cloudflare API 上下文（endpoint + Bearer token + zones，来自 dev.json），交给 CLI 执行 DNS/缓存等操作 |
+| `/cf [指令]` | 指示 CLI 读取 `dev.json` 中的 Cloudflare API Token 与域名列表（不在 prompt 中拼入明文 token）并执行 DNS/缓存等操作 |
 | `/help` | 显示帮助 |
 
 ### `/goal`（特殊路径，不在 switch 中）

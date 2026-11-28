@@ -97,9 +97,13 @@ function sql(dbPath, statement) {
 async function waitForPort(port, timeoutMs = 10000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    const probe = spawnSync('bash', ['-lc', `ss -tln | grep -q ':${port} '`], { encoding: 'utf8' });
-    if (probe.status === 0) return;
-    await sleep(100);
+    const ok = await new Promise((resolve) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: Number(port) });
+      sock.once('connect', () => { sock.destroy(); resolve(true); });
+      sock.once('error', () => { sock.destroy(); resolve(false); });
+    });
+    if (ok) return;
+    await sleep(50);
   }
   throw new Error(`Timed out waiting for port ${port}`);
 }
@@ -114,13 +118,15 @@ async function waitForFile(filePath, timeoutMs = 10000) {
 }
 
 async function withServer(env, fn) {
-  const child = spawn('/usr/bin/node', [SERVER_PATH], {
+  const child = spawn(process.execPath, [SERVER_PATH], {
     cwd: REPO_DIR,
     env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
   let stderr = '';
+  let exited = false;
+  child.once('exit', () => { exited = true; });
   child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
   child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
 
@@ -128,9 +134,14 @@ async function withServer(env, fn) {
     await waitForPort(env.PORT, 10000);
     await fn({ child, stdout: () => stdout, stderr: () => stderr });
   } finally {
-    child.kill('SIGTERM');
-    await sleep(300);
-    if (!child.killed) child.kill('SIGKILL');
+    if (!exited) {
+      child.kill('SIGTERM');
+      const deadline = Date.now() + 1500;
+      while (!exited && Date.now() < deadline) await sleep(50);
+      if (!exited) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    }
   }
 }
 
@@ -721,7 +732,12 @@ async function main() {
     assert(profileSwitchSpawn.includes('resume') && profileSwitchSpawn.includes(threadIdBeforeMode), 'Codex profile switch should keep resume context');
     assert(profileSwitchSpawn.includes('--model gpt-5.4'), 'Codex profile switch should run with new profile model');
 
-    const runtimeToml = fs.readFileSync(path.join(configDir, 'codex-session-home', firstMessageSession.sessionId, 'config.toml'), 'utf8');
+    const storedAfterCustomSpawn = JSON.parse(fs.readFileSync(codexSessionPath, 'utf8'));
+    assert(
+      storedAfterCustomSpawn.codexHomeDir && storedAfterCustomSpawn.codexHomeDir.includes('codex-profile-home'),
+      'Codex custom profile should use per-profile codex-profile-home isolation'
+    );
+    const runtimeToml = fs.readFileSync(path.join(storedAfterCustomSpawn.codexHomeDir, 'config.toml'), 'utf8');
     assert(runtimeToml.includes('preferred_auth_method = "apikey"'), 'Codex custom profile should write isolated runtime auth mode');
     assert(runtimeToml.includes('base_url = "https://example.org/v1"'), 'Codex custom profile should write isolated runtime base_url');
     assert(runtimeToml.includes('model = "gpt-5.4"'), 'Codex custom profile should write isolated runtime model');
@@ -775,6 +791,30 @@ async function main() {
     const remapStored = JSON.parse(fs.readFileSync(remapSessionPath, 'utf8'));
     assert(remapStored.model === 'regression-opus-v2', '保存模型配置后旧模型名（含历史 [1m] 后缀）会话应被重映射为无 [1m] 的新模板模型名（v1.6.1 起不再追加 [1m]）');
     assert(remapStored.updated === remapUpdatedBefore, '模型重映射不得刷新会话 updated 时间戳（时间戳批量污染回归）');
+
+    // Claude 自定义模板隔离验证：不得改写本机 ~/.claude/settings.json，应通过 0600 私有 --settings 文件传递且日志不泄露 API Key
+    const homeClaudeSettings = path.join(homeDir, '.claude', 'settings.json');
+    assert(!fs.existsSync(homeClaudeSettings), 'Claude 自定义模板保存后不得创建或覆盖 ~/.claude/settings.json');
+    ws.send(JSON.stringify({ type: 'message', text: 'claude custom settings isolation check', mode: 'yolo', agent: 'claude' }));
+    const customClaudeSession = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'claude' && msg.title === 'claude custom settings isolation check');
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === customClaudeSession.sessionId);
+    assert(!fs.existsSync(homeClaudeSettings), 'Claude 自定义模板 spawn 后仍不得改写 ~/.claude/settings.json');
+    const customClaudeSpawnLine = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
+      .trim()
+      .split('\n')
+      .find((line) => line.includes(`"event":"process_spawn"`) && line.includes(customClaudeSession.sessionId.slice(0, 8)));
+    assert(customClaudeSpawnLine && customClaudeSpawnLine.includes('--settings '), 'Claude 自定义模板 spawn 应传递 --settings <file>');
+    assert(!customClaudeSpawnLine.includes('sk-regression-model'), 'Claude process.log args 中不得暴露明文 API Key');
+    const claudeRuntimeDir = path.join(configDir, 'claude-runtime-settings');
+    const runtimeFiles = fs.existsSync(claudeRuntimeDir) ? fs.readdirSync(claudeRuntimeDir).filter((f) => f.endsWith('.json')) : [];
+    assert(runtimeFiles.length >= 1, 'Claude 自定义模板应在 config/claude-runtime-settings/ 生成隔离配置文件');
+    const isolatedPath = path.join(claudeRuntimeDir, runtimeFiles[0]);
+    if (process.platform !== 'win32') {
+      assert((fs.statSync(isolatedPath).mode & 0o777) === 0o600, 'Claude 隔离 settings 文件权限应为 0600');
+    }
+    const isolatedSettings = JSON.parse(fs.readFileSync(isolatedPath, 'utf8'));
+    assert(isolatedSettings?.env?.ANTHROPIC_AUTH_TOKEN === 'sk-regression-model' && isolatedSettings?.env?.ANTHROPIC_BASE_URL === 'https://example.org/v1', 'Claude 隔离 settings 文件应包含模板 API Key 与 Base URL');
+
     // 恢复 local 模式，避免影响后续测试的模型配置状态
     ws.send(JSON.stringify({
       type: 'save_model_config',
@@ -782,6 +822,42 @@ async function main() {
     }));
     await nextMessage(messages, ws, (msg) => msg.type === 'model_config' && msg.config?.mode === 'local');
     try { fs.rmSync(remapSessionPath); } catch {}
+
+    // 本地配置读取与快照保存不得向前端泄露明文 API Key（Claude + Codex）
+    const secretClaudeKey = 'sk-ant-plaintext-secret-9876543210';
+    const secretCodexKey = 'sk-openai-plaintext-secret-1234567890';
+    mkdirp(path.join(homeDir, '.claude'));
+    fs.writeFileSync(path.join(homeDir, '.claude', 'settings.json'), JSON.stringify({
+      env: {
+        ANTHROPIC_AUTH_TOKEN: secretClaudeKey,
+        ANTHROPIC_BASE_URL: 'https://local.example.test',
+      },
+    }, null, 2), { mode: 0o600 });
+    fs.writeFileSync(path.join(homeDir, '.codex', 'auth.json'), JSON.stringify({
+      OPENAI_API_KEY: secretCodexKey,
+    }, null, 2), { mode: 0o600 });
+
+    ws.send(JSON.stringify({ type: 'read_claude_local_config' }));
+    const claudeLocalMsg = await nextMessage(messages, ws, (msg) => msg.type === 'claude_local_config');
+    assert(claudeLocalMsg.sourceFound === true, 'read_claude_local_config 应检测到模拟 settings.json');
+    assert(claudeLocalMsg.config?.apiKey && claudeLocalMsg.config.apiKey.includes('****'), 'read_claude_local_config 返回的 apiKey 必须脱敏');
+    assert(!JSON.stringify(claudeLocalMsg).includes(secretClaudeKey), 'read_claude_local_config 不得泄露明文 API Key');
+
+    ws.send(JSON.stringify({ type: 'read_codex_local_config' }));
+    const codexLocalMsg = await nextMessage(messages, ws, (msg) => msg.type === 'codex_local_config');
+    assert(codexLocalMsg.hasApiKey === true, 'read_codex_local_config 应检测到模拟 auth.json');
+    assert(codexLocalMsg.config?.apiKey && codexLocalMsg.config.apiKey.includes('****'), 'read_codex_local_config 返回的 apiKey 必须脱敏');
+    assert(!JSON.stringify(codexLocalMsg).includes(secretCodexKey), 'read_codex_local_config 不得泄露明文 API Key');
+
+    ws.send(JSON.stringify({ type: 'save_local_snapshot' }));
+    const snapModelCfg = await nextMessage(messages, ws, (msg) => msg.type === 'model_config' && msg.config?.localSnapshot?.apiBase === 'https://local.example.test');
+    assert(!JSON.stringify(snapModelCfg).includes(secretClaudeKey), 'model_config.localSnapshot 不得下发明文 API Key');
+    assert(snapModelCfg.config.localSnapshot.apiKey.includes('****'), 'model_config.localSnapshot.apiKey 必须脱敏');
+    const diskModelAfterSnap = JSON.parse(fs.readFileSync(path.join(configDir, 'model.json'), 'utf8'));
+    assert(diskModelAfterSnap.localSnapshot?.apiKey === secretClaudeKey, '服务端落盘的 localSnapshot 必须保留真实 API Key 以供恢复');
+    // 清理临时写入的模拟 settings.json，避免影响后续测试对默认 200K 窗口的断言
+    try { fs.rmSync(path.join(homeDir, '.claude', 'settings.json')); } catch {}
+    try { fs.rmSync(path.join(homeDir, '.codex', 'auth.json')); } catch {}
 
     ws.send(JSON.stringify({ type: 'message', text: '/compact', sessionId: firstMessageSession.sessionId, mode: 'yolo', agent: 'codex' }));
     await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /正在执行/.test(msg.message || '') && /Codex \/compact/.test(msg.message || ''));
@@ -968,10 +1044,12 @@ async function main() {
     const devJsonOnDisk = JSON.parse(fs.readFileSync(path.join(configDir, 'dev.json'), 'utf8'));
     assert(devJsonOnDisk.cloudflare?.apiToken === cfTokenValue, 'Masked Cloudflare token save must keep the original token on disk');
 
-    // /cf with args: prompt injected to CLI must contain the raw token, endpoint, zone name and user instruction.
+    // /cf with args: prompt must direct CLI to read dev.json (never leak raw token into prompt/transcript),
+    // and include endpoint, Bearer auth instructions, zone names, and user instruction.
     ws.send(JSON.stringify({ type: 'message', text: '/cf 检查 DNS', sessionId: claudeImageSession.sessionId, mode: 'plan', agent: 'claude' }));
     const cfPromptDelta = await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /api\.cloudflare\.com/.test(msg.text || ''));
-    assert(cfPromptDelta.text.includes(cfTokenValue), '/cf prompt must inject the raw Cloudflare API token to the CLI');
+    assert(!cfPromptDelta.text.includes(cfTokenValue), '/cf prompt must NOT leak the raw Cloudflare API token into the prompt');
+    assert(cfPromptDelta.text.includes('dev.json') && /cloudflare\.apiToken/.test(cfPromptDelta.text || ''), '/cf prompt must instruct CLI to read cloudflare.apiToken from dev.json');
     assert(/Bearer/.test(cfPromptDelta.text || '') && /api\.cloudflare\.com\/client\/v4/.test(cfPromptDelta.text || ''), '/cf prompt must include endpoint and Bearer auth instructions');
     assert(/example\.com/.test(cfPromptDelta.text || ''), '/cf prompt must list configured zone names');
     assert(/检查 DNS/.test(cfPromptDelta.text || ''), '/cf prompt must carry the user instruction');
@@ -1064,6 +1142,8 @@ async function main() {
     assert(importedCodex.contextUsage == null, 'Codex import must not carry usage (v1.6.1 水位快照仅由运行期任务完成点产生)');
 
     const importedSessionId = importedCodex.sessionId;
+    // 先消费导入后包含新会话的 session_list，避免后续 delete_session 误匹配队列里更早的旧 session_list
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list' && msg.sessions.some((s) => s.id === importedSessionId));
     ws.send(JSON.stringify({ type: 'delete_session', sessionId: importedSessionId }));
     await nextMessage(messages, ws, (msg) => msg.type === 'session_list' && !msg.sessions.some((s) => s.id === importedSessionId));
 
@@ -1650,10 +1730,12 @@ async function testIpBanEnforcement() {
     CODEX_PATH: MOCK_CODEX,
     // CC_WEB_TRUSTED_PROXIES intentionally NOT set
   }, async () => {
-    // Attempt 3 failed auths with spoofed XFF
+    // Attempt 3 failed auths with spoofed XFF header on WS handshake
     for (let i = 0; i < 3; i++) {
       await new Promise((resolve) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${port2}/ws`);
+        const ws = new WebSocket(`ws://127.0.0.1:${port2}/ws`, {
+          headers: { 'X-Forwarded-For': '198.51.100.42' },
+        });
         ws.on('open', () => {
           ws.send(JSON.stringify({ type: 'auth', password: 'wrong' }));
         });
@@ -1839,8 +1921,8 @@ process.stdin.on('end', () => {
     assert(typeof midRunInfo.activeOutput === 'string' && midRunInfo.activeOutput.length > 0, '运行中任务的 session_info 应附带非空 activeOutput');
     assert(midRunInfo.activeOutput.includes('SLOW_CHUNK_1'), 'activeOutput 应包含已流出的 SLOW_CHUNK_1 片段');
 
-    // conn2 的 load_session 抢占了 entry.ws（此后 text_delta 只发给 conn2）。
-    // 原客户端再 load_session 切回——这正是断线重连补齐路径：拿回全量 activeOutput + 恢复 done 送达
+    // 多客户端同时观看同一运行中会话：conn2 load_session 不再抢占踢掉 conn1，两端都应持续收到后续事件与 done。
+    // 原客户端再 load_session 一次同时覆盖断线重连补齐路径（拿回全量 activeOutput）
     conn1.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
     const reconnectInfo = await nextMessage(conn1.messages, conn1.ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
     assert(reconnectInfo.isRunning === true, '原客户端重连式 load_session 应看到 isRunning=true');
@@ -1854,14 +1936,29 @@ process.stdin.on('end', () => {
     assert(pingCount >= 1, `3 秒内应收到至少 1 个协议级 ping（间隔 400ms，实际收到 ${pingCount} 个）`);
     assert(conn1.ws.readyState === WebSocket.OPEN, '正常回 pong 的连接不应被心跳 terminate');
 
-    // 原客户端（entry.ws 持有者）必须正常收到 done：心跳未误杀连接、补齐未破坏完成链路
-    await nextMessage(conn1.messages, conn1.ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId, 20000);
+    // 多端广播：conn1 与 conn2 均在观看同一会话，两端都必须收到 done（互不抢占断流）
+    await Promise.all([
+      nextMessage(conn1.messages, conn1.ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId, 20000),
+      nextMessage(conn2.messages, conn2.ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId, 20000),
+    ]);
 
     // 任务结束后再 load_session：activeOutput 必须省略（仅运行中会话携带），isRunning=false
     conn2.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
     const finishedInfo = await nextMessage(conn2.messages, conn2.ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
     assert(finishedInfo.isRunning === false, '任务结束后 session_info 应标记 isRunning=false');
     assert(!('activeOutput' in finishedInfo), '任务结束后 session_info 不应携带 activeOutput 键');
+
+    // attach_view 轻量绑定验证：conn2 detach 后通过 attach_view 重新绑定，无需重传历史即可收到新任务流式广播并可执行 abort
+    conn2.ws.send(JSON.stringify({ type: 'detach_view' }));
+    conn2.ws.send(JSON.stringify({ type: 'attach_view', sessionId }));
+    conn1.ws.send(JSON.stringify({ type: 'message', sessionId, text: 'second slow run for attach_view', mode: 'yolo', agent: 'claude' }));
+    const conn2LiveDelta = await nextMessage(conn2.messages, conn2.ws, (msg) => msg.type === 'text_delta' && msg.sessionId === sessionId && /SLOW_CHUNK_1/.test(msg.text || ''));
+    assert(/SLOW_CHUNK_1/.test(conn2LiveDelta.text || ''), '通过 attach_view 绑定的客户端必须收到实时 text_delta 广播');
+    conn2.ws.send(JSON.stringify({ type: 'abort' }));
+    await Promise.all([
+      nextMessage(conn1.messages, conn1.ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId, 15000),
+      nextMessage(conn2.messages, conn2.ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId, 15000),
+    ]);
 
     conn2.ws.close();
     conn1.ws.close();
@@ -1912,6 +2009,18 @@ async function testRobustnessHardening() {
     });
     assert(attachment1 && attachment1.id, 'Attachment upload with valid token should succeed');
 
+    // Malformed X-Filename percent-encoding must return 400 (must NOT crash server via uncaughtException)
+    const badNameResp = await fetch(`http://127.0.0.1:${port}/api/attachments`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${conn.token}`,
+        'Content-Type': 'image/png',
+        'X-Filename': '%E0%A4%A',
+      },
+      body: Buffer.from('bad'),
+    });
+    assert(badNameResp.status === 400, `Malformed X-Filename must return 400 without crashing server (got ${badNameResp.status})`);
+
     // Change password → tokenMemory reset, conn.token must be invalid for HTTP path too
     conn.ws.send(JSON.stringify({ type: 'change_password', currentPassword: password, newPassword: 'NewRobust!567' }));
     await nextMessage(conn.messages, conn.ws, (msg) => msg.type === 'password_changed' && msg.success);
@@ -1928,8 +2037,66 @@ async function testRobustnessHardening() {
     });
     assert(resp.status === 401, `Old token must be rejected on HTTP path after password change (expected 401, got ${resp.status})`);
 
+    // Verify model.json is written with 0600 mode (no world-readable secret)
+    const conn2 = await connectWs(port, 'NewRobust!567');
+    await nextMessage(conn2.messages, conn2.ws, (msg) => msg.type === 'session_list');
+    conn2.ws.send(JSON.stringify({
+      type: 'save_model_config',
+      config: {
+        mode: 'custom',
+        activeTemplate: 'PermTest',
+        templates: [{ name: 'PermTest', apiKey: 'sk-perm-secret-123456', apiBase: 'https://example.org', defaultModel: 'claude-opus-4-6' }],
+      },
+    }));
+    await nextMessage(conn2.messages, conn2.ws, (msg) => msg.type === 'model_config');
+    const modelMode = fs.statSync(path.join(configDir, 'model.json')).mode & 0o777;
+    assert(modelMode === 0o600, `model.json must have 0600 permissions (got 0${modelMode.toString(8)})`);
+
+    // Verify /clear resets contextUsage to null
+    conn2.ws.send(JSON.stringify({ type: 'new_session', agent: 'claude', cwd: tempRoot, mode: 'yolo' }));
+    const clearSess = await nextMessage(conn2.messages, conn2.ws, (msg) => msg.type === 'session_info' && msg.agent === 'claude');
+    const clearSessPath = path.join(sessionsDir, `${clearSess.sessionId}.json`);
+    const clearSessJson = JSON.parse(fs.readFileSync(clearSessPath, 'utf8'));
+    clearSessJson.contextUsage = { contextTokens: 123456, windowTokens: 200000 };
+    fs.writeFileSync(clearSessPath, JSON.stringify(clearSessJson, null, 2));
+    conn2.ws.send(JSON.stringify({ type: 'message', text: '/clear', sessionId: clearSess.sessionId, agent: 'claude' }));
+    const clearedInfo = await nextMessage(conn2.messages, conn2.ws, (msg) => msg.type === 'session_info' && msg.sessionId === clearSess.sessionId);
+    assert(clearedInfo.contextUsage === null, '/clear must reset contextUsage to null');
+
+    conn2.ws.close();
     conn.ws.close();
   });
+
+  // Verify async spawn ENOENT does NOT crash the gateway via uncaughtException
+  const portBadBin = await getFreePort();
+  const tempRootBad = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-badbin-'));
+  const cfgBad = path.join(tempRootBad, 'config');
+  const sessBad = path.join(tempRootBad, 'sessions');
+  const logsBad = path.join(tempRootBad, 'logs');
+  const homeBad = path.join(tempRootBad, 'home');
+  for (const d of [cfgBad, sessBad, logsBad, homeBad]) mkdirp(d);
+  await withServer({
+    PORT: String(portBadBin),
+    CC_WEB_PASSWORD: password,
+    CC_WEB_CONFIG_DIR: cfgBad,
+    CC_WEB_SESSIONS_DIR: sessBad,
+    CC_WEB_LOGS_DIR: logsBad,
+    HOME: homeBad,
+    CLAUDE_PATH: '/nonexistent/path/to/claude-missing-bin',
+    CODEX_PATH: MOCK_CODEX,
+  }, async () => {
+    const conn = await connectWs(portBadBin, password);
+    await nextMessage(conn.messages, conn.ws, (msg) => msg.type === 'session_list');
+    conn.ws.send(JSON.stringify({ type: 'message', text: 'hello missing bin', agent: 'claude', mode: 'yolo' }));
+    const errMsg = await nextMessage(conn.messages, conn.ws, (msg) => msg.type === 'error');
+    assert(/找不到 Claude CLI|ENOENT/.test(errMsg.message || ''), `Expected friendly ENOENT error, got: ${errMsg.message}`);
+    await nextMessage(conn.messages, conn.ws, (msg) => msg.type === 'done');
+    // Server must still be alive and responsive after async spawn error
+    conn.ws.send(JSON.stringify({ type: 'list_sessions' }));
+    await nextMessage(conn.messages, conn.ws, (msg) => msg.type === 'session_list');
+    conn.ws.close();
+  });
+  fs.rmSync(tempRootBad, { recursive: true, force: true });
 
   fs.rmSync(tempRoot, { recursive: true, force: true });
   console.log('Robustness hardening checks passed.');
@@ -1969,9 +2136,12 @@ async function testXssHardening() {
       assert(resp.headers.get('referrer-policy') === 'same-origin', `Referrer-Policy missing on ${path}`);
     }
 
-    // 2. index.html must load DOMPurify from CDN
+    // 2. index.html must load DOMPurify from CDN and must NOT contain inline <script> blocks (blocked by strict CSP)
     const indexHtml = await (await fetch(`http://127.0.0.1:${port}/`)).text();
     assert(/dompurify\/[\d.]+\/purify\.min\.js/.test(indexHtml), 'index.html must reference DOMPurify script');
+    assert(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(indexHtml), 'index.html must not contain inline <script> without src (CSP blocks unsafe-inline)');
+    const themeInitResp = await fetch(`http://127.0.0.1:${port}/theme-init.js`);
+    assert(themeInitResp.status === 200, 'theme-init.js must be served as external static script');
 
     // 3. app.js must no longer contain inline onclick=/onerror= strings in markdown path
     //    (decorateCodeBlocks uses addEventListener; renderMarkdown goes through DOMPurify)
