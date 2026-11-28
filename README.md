@@ -118,7 +118,10 @@ cc-web/
 ├── server.js              # Node.js 后端（HTTP + WebSocket + 进程管理 + 通知）
 ├── lib/
 │   ├── agent-runtime.js    # Claude / Codex / Antigravity 运行时适配层
-│   └── codex-rollouts.js   # Codex rollout 历史解析
+│   ├── auth.js             # scrypt 密码哈希与 token 指纹持久化
+│   ├── client-ip.js        # 客户端 IP 解析（防 XFF 伪造）
+│   ├── codex-rollouts.js   # Codex rollout 历史解析
+│   └── context-usage.js    # 三端上下文窗口水位估算与窗口解析
 ├── public/
 │   ├── index.html          # 页面结构
 │   ├── app.js              # 前端逻辑（WebSocket 通信、UI 交互）

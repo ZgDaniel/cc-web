@@ -15,7 +15,7 @@
 
 `server.js` 中 `normalizeSession()` 在加载时统一字段默认值。**新增字段必须在 `normalizeSession` 设默认值**，保证前向兼容。
 
-当前在该函数设默认值的字段：`agent` / `claudeSessionId` / `codexThreadId` / `codexHomeDir` / `codexRuntimeKey` / `totalCost` / `contextUsage` / `taskMode` / `sshHostId` / `remoteCwd` / `group` / `messages`。
+当前在该函数设默认值的字段：`agent` / `claudeSessionId` / `codexThreadId` / `agyConversationId` / `agyTemplate` / `codexHomeDir` / `codexRuntimeKey` / `totalCost` / `contextUsage` / `taskMode` / `sshHostId` / `remoteCwd` / `group` / `messages`。
 
 **不在该函数设默认值**（由创建/业务路径显式赋值）：
 - `permissionMode` — 由 `handleNewSession` / `handleMessage` 创建时赋值，默认 `'yolo'`
@@ -38,9 +38,11 @@
 
 | 字段 | 含义 |
 |---|---|
-| `agent` | `'claude'` 或 `'codex'` |
+| `agent` | `'claude'`、`'codex'` 或 `'agy'` |
 | `claudeSessionId` | Claude resume 句柄 |
 | `codexThreadId` | Codex resume 线程 id |
+| `agyConversationId` | Antigravity(agy) resume 会话 id（`-r`） |
+| `agyTemplate` | Antigravity(agy) 建会话时绑定的模板名（来自 `config/agy.json`） |
 | `codexHomeDir` | Codex 隔离 profile 目录（CODEX_HOME） |
 | `codexRuntimeKey` | Codex runtime 认证 key |
 | `permissionMode` | cc-web 内部值：`'default'` / `'plan'` / `'yolo'`（= `dangerously_skip_permissions`）。默认 `'yolo'`。Claude/Codex 各自 CLI 参数映射见 [ARCHITECTURE.md](./ARCHITECTURE.md#权限模式映射) |
@@ -48,7 +50,7 @@
 | `cwd` | 工作目录 |
 | `taskMode` | `'local'` 或 `'remote'`（remote 携带 `sshHostId` + `remoteCwd`） |
 | `totalCost` | 累计美元成本（v1.6.1 起前端不展示，仅内部累计） |
-| `contextUsage` | 上下文窗口水位快照 `{ contextTokens, windowTokens }`（最近一次任务完成点，不累计；窗口按 CC/Codex 各自配置解析，缺省 200K/272K，见 `lib/context-usage.js`） |
+| `contextUsage` | 上下文窗口水位快照 `{ contextTokens, windowTokens }`（单次 API 请求水位，绝不用整轮/多步累计消费：Claude 优先 transcript JSONL 最后有效主线 assistant / `compact_boundary.postTokens`，窗口优先 `result.modelUsage[model].contextWindow`；Codex 优先 rollout `token_count.info.last_token_usage.input_tokens` 与 `model_context_window`；agy 取最后一步 `agent_response DONE` 的 `input + cache_read`，`checkpoint DONE` 时清零旧高水位；加载静态会话时自动用磁盘原生记录校准历史脏数据） |
 | `hasUnread` | 是否有未读消息（侧栏高亮） |
 | `updated` | 最后更新时间戳（ISO） |
 | `group` | 所属分组 id（`''`=未分组，`normalizeSession` 设默认值） |
@@ -150,14 +152,15 @@ CLI 执行压缩时 cc-web 把 compact 边界事件转成 `system_message`（`ki
 
 - **Claude**：stream-json stdout 事件形态（CLI 2.1.145 实测）为 `{ type:'system', subtype:'compact_boundary', compact_metadata:{ trigger:'manual'|'auto', pre_tokens, post_tokens, duration_ms }, session_id }`（注意 stdout 为 snake_case；落盘 transcript jsonl 为 camelCase `compactMetadata.preTokens/postTokens`，两种都兼容）。文案：`◎ 上下文已压缩（前 93,158 → 后 5,762 tokens）`，token 数取不到时退化为 `◎ 上下文已压缩`。
 - **Codex**：压缩产物是 `compaction` / `context_compaction` 类型的 item（`item.started` / `item.completed`，不带 pre/post token 数），completed 时发 `◎ 上下文已压缩`，且不当工具调用渲染。
+- **Antigravity(agy)**：原生支持 `/compact [message]`；压缩产生 `step_type: "checkpoint"`（`state: "DONE"`）事件，透传为 `◎ 上下文已压缩`；同时以 `result.status === 'SUCCESS'` 标记成功，避免无回复文本且 stderr 带 warning 时被兜底误判为报错。
 
 #### 预防性水位压缩（P2，事前预防）
 
 与事后兜底（上面 P0）叠加成双保险，互不依赖。仅 Claude resume 场景（`session.claudeSessionId` 存在）生效：
 
 1. `handleMessage` 在构造 spawn 之前，用 `locateClaudeSessionJsonl`（复用原生导入的定位方式）找 `~/.claude/projects/<dir>/<sessionId>.jsonl`
-2. `lib/context-usage.js` 的 `estimateClaudeContextUsage` 从文件**末尾向前**找最后一条带 usage 的 assistant 记录，取 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`（≈ 下一次请求的上下文规模）
-3. `shouldPreemptiveCompact(usageTokens, windowTokens, AUTOCOMPACT_PCT)`：窗口 = `resolveClaudeContextWindow()`（读 `~/.claude/settings.json` 的 `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS`，为正整数则用之，缺省 200,000；不再按模型名 `[1m]` 后缀推断）；水位 ≥ 窗口 × 阈值%（`CC_WEB_AUTOCOMPACT_PCT` 可调，默认 80%）即触发
+2. `lib/context-usage.js` 的 `estimateClaudeContextUsage` 从文件**末尾向前**找最后一条有效主线 `assistant`（跳过 sidechain / `isApiErrorMessage` / `<synthetic>` / 全 0）或 `compact_boundary`（取 `postTokens`），返回 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`（≈ 下一次请求的上下文规模）
+3. `shouldPreemptiveCompact(usageTokens, windowTokens, AUTOCOMPACT_PCT)`：窗口优先沿用会话上次 `result.modelUsage` 上报的权威窗口（自动识别 `[1m]`），否则 `resolveClaudeContextWindow()`（读 `~/.claude/settings.json` 的 `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS`，缺省 200,000）；水位 ≥ 窗口 × 阈值%（`CC_WEB_AUTOCOMPACT_PCT` 可调，默认 80%）即触发
 4. 触发时发 `◎ 检测到上下文接近上限，先执行压缩再发送您的消息`，然后**复用 P0 注入链路**：写 `pendingCompactRetries`（`reason:'auto'`，text=原消息）+ `pendingSlashCommands`（`kind:'compact'`）+ 以 `/compact` 为输入走 `handleMessage` spawn；compact 完成后原消息由现有 `handleProcessComplete` 重放链路发送
 
 **零改变约束**：定位不到 jsonl / 无 usage / 解析异常 / 带附件（无法重放）/ 文本为空——一律静默走原流程。防循环护栏 `preemptCompactGuard`：预防压缩后直到观察到一次正常（非 slash 注入）运行完成、或用户手动 `/compact`、或删除会话之前，不再对同一会话重复预防压缩。

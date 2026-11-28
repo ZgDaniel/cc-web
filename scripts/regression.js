@@ -409,16 +409,19 @@ async function testAuthStoreTokenMigration() {
 //   - shouldPreemptiveCompact：窗口由调用方显式传入 × 高低水位四组合
 async function testContextUsage() {
   const {
+    extractClaudeModelContextWindow,
     estimateClaudeContextUsage,
+    estimateCodexContextUsage,
     shouldPreemptiveCompact,
     resolveClaudeContextWindow,
     resolveCodexContextWindow,
   } = require('../lib/context-usage');
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-usage-'));
 
-  const usageLine = (usage) => JSON.stringify({
+  const usageLine = (usage, extra = {}) => JSON.stringify({
     type: 'assistant',
-    message: { content: [{ type: 'text', text: 'ok' }], usage },
+    ...extra,
+    message: { content: [{ type: 'text', text: 'ok' }], ...(extra.message || {}), usage },
   });
 
   const jsonlPath = path.join(tempDir, 'session.jsonl');
@@ -428,22 +431,63 @@ async function testContextUsage() {
     JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'no usage here' }] } }),
     'this-line-is-not-json',
     usageLine({ input_tokens: 900, cache_read_input_tokens: 90, cache_creation_input_tokens: 10, output_tokens: 5 }),
+    // 尾部追加 sidechain / synthetic error / 全 0 占位行，均不得覆盖有效水位 1000
+    usageLine({ input_tokens: 50000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, { isSidechain: true }),
+    usageLine({ input_tokens: 60000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, { parent_tool_use_id: 'toolu_sub' }),
+    usageLine({ input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, { isApiErrorMessage: true, message: { model: '<synthetic>' } }),
     '',
   ].join('\n'));
 
-  assert(estimateClaudeContextUsage(jsonlPath) === 1000, 'estimate should sum the LAST usage-bearing assistant line (900+90+10)');
+  assert(estimateClaudeContextUsage(jsonlPath) === 1000, 'estimate should sum the LAST valid main-thread assistant line (900+90+10), skipping sidechain/error/zero');
+
+  // compact_boundary 在末尾时返回 postTokens
+  const compactedJsonlPath = path.join(tempDir, 'compacted.jsonl');
+  fs.writeFileSync(compactedJsonlPath, [
+    usageLine({ input_tokens: 120000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }),
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual', preTokens: 120000, postTokens: 12345 } }),
+    '',
+  ].join('\n'));
+  assert(estimateClaudeContextUsage(compactedJsonlPath) === 12345, 'estimate should use compact_boundary postTokens when it is newer than last assistant');
+
+  // result.modelUsage 权威窗口解析（支持 [1m] 与多模型权重挑选）
+  assert(
+    extractClaudeModelContextWindow({
+      'claude-opus-4-6[1m]': { inputTokens: 5000, cacheReadInputTokens: 20000, contextWindow: 1000000 },
+      'claude-haiku-4-5-20251001': { inputTokens: 300, contextWindow: 200000 },
+    }, 'claude-opus-4-6[1m]') === 1000000,
+    'extractClaudeModelContextWindow should match preferred [1m] model'
+  );
+  assert(
+    extractClaudeModelContextWindow({
+      'claude-opus-4-6[1m]': { inputTokens: 5000, cacheReadInputTokens: 20000, contextWindow: 1000000 },
+      'claude-haiku-4-5-20251001': { inputTokens: 300, contextWindow: 200000 },
+    }, null) === 1000000,
+    'extractClaudeModelContextWindow should pick heaviest primary model when preferredModel is empty'
+  );
+
+  // Codex rollout 尾扫：只取 last_token_usage.input_tokens + model_context_window，忽略 total_token_usage
+  const codexRolloutPath = path.join(tempDir, 'rollout-codex.jsonl');
+  fs.writeFileSync(codexRolloutPath, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 10000 }, last_token_usage: { input_tokens: 10000 }, model_context_window: 258400 } } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 94745254 }, last_token_usage: { input_tokens: 109125, cached_input_tokens: 108861 }, model_context_window: 258400 } } }),
+    '',
+  ].join('\n'));
+  const codexSnap = estimateCodexContextUsage(codexRolloutPath);
+  assert(codexSnap?.contextTokens === 109125 && codexSnap?.windowTokens === 258400, `estimateCodexContextUsage should return last_token_usage (109125/258400), got ${JSON.stringify(codexSnap)}`);
 
   const noUsagePath = path.join(tempDir, 'no-usage.jsonl');
   fs.writeFileSync(noUsagePath, `${JSON.stringify({ type: 'assistant', message: { content: [] } })}\n`);
   assert(estimateClaudeContextUsage(noUsagePath) === null, 'jsonl without usage must return null');
   assert(estimateClaudeContextUsage(path.join(tempDir, 'missing.jsonl')) === null, 'missing file must return null');
 
-  // v1.6.1 窗口解析：Claude settings.json env（正整数生效，非法/缺失回退 200000，首读缓存）
+  // 窗口解析：Claude settings.json env（正整数生效，非法/缺失回退 200000，mtime 变化时热更新）
   const settingsPath = path.join(tempDir, 'settings.json');
   fs.writeFileSync(settingsPath, JSON.stringify({ env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: 350000 } }));
   assert(resolveClaudeContextWindow(settingsPath) === 350000, 'claude window should read env.CLAUDE_CODE_MAX_CONTEXT_TOKENS');
   fs.writeFileSync(settingsPath, JSON.stringify({ env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: 999000 } }));
-  assert(resolveClaudeContextWindow(settingsPath) === 350000, 'claude window resolve must cache the first read');
+  const futureTime = new Date(Date.now() + 5000);
+  fs.utimesSync(settingsPath, futureTime, futureTime);
+  assert(resolveClaudeContextWindow(settingsPath) === 999000, 'claude window resolve must refresh when settings.json mtime changes');
   const badSettingsPath = path.join(tempDir, 'settings-bad.json');
   fs.writeFileSync(badSettingsPath, JSON.stringify({ env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: 'not-a-number' } }));
   assert(resolveClaudeContextWindow(badSettingsPath) === 200000, 'non-integer claude window config must fall back to 200000');
@@ -810,6 +854,46 @@ async function main() {
     await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === codexUsageSession.sessionId);
     const storedCodexUsageSession = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${codexUsageSession.sessionId}.json`), 'utf8'));
     assert(storedCodexUsageSession.contextUsage?.contextTokens === 12 && storedCodexUsageSession.contextUsage?.windowTokens === 400000, 'Codex session should persist contextUsage watermark snapshot');
+
+    // Codex 多步工具调用水位：rollout last_token_usage=45000 / model_context_window=258400 必须覆盖 turn.completed 累计 250000
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger codex multi-step usage', sessionId: codexUsageSession.sessionId, mode: 'yolo', agent: 'codex' }));
+    const codexMultiUsage = await nextMessage(messages, ws, (msg) => msg.type === 'usage' && msg.sessionId === codexUsageSession.sessionId);
+    assert(codexMultiUsage.contextTokens === 45000, `Codex multi-step watermark must use rollout last_token_usage=45000, not cumulative 250000 (got ${codexMultiUsage.contextTokens})`);
+    assert(codexMultiUsage.windowTokens === 258400, `Codex multi-step windowTokens must use rollout model_context_window=258400 (got ${codexMultiUsage.windowTokens})`);
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === codexUsageSession.sessionId);
+
+    // Claude 多步工具调用水位：必须取主线最后一条 assistant(20000) + modelUsage.contextWindow(1000000)，不得用累计 result.usage(35000) 或子代理(50000)
+    // 使用独立会话避免手动 /compact 修改 claudeImageSession 的 mock compacted 状态（后续 P0 超限重试测试依赖未压缩态）
+    ws.send(JSON.stringify({ type: 'new_session', agent: 'claude', cwd: tempRoot, mode: 'yolo' }));
+    const claudeMultiSession = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'claude' && msg.cwd === tempRoot);
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger claude multi-turn usage', sessionId: claudeMultiSession.sessionId, mode: 'yolo', agent: 'claude' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === claudeMultiSession.sessionId);
+    const storedClaudeMulti = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${claudeMultiSession.sessionId}.json`), 'utf8'));
+    assert(storedClaudeMulti.contextUsage?.contextTokens === 20000, `Claude multi-turn watermark must be 20000, not cumulative 35000 or subagent 50000 (got ${storedClaudeMulti.contextUsage?.contextTokens})`);
+    assert(storedClaudeMulti.contextUsage?.windowTokens === 1000000, `Claude multi-turn windowTokens must use result.modelUsage 1000000 (got ${storedClaudeMulti.contextUsage?.windowTokens})`);
+
+    // Claude /compact 后应按 compact_boundary.post_tokens=5762 刷新水位（不得停留在 20000）
+    ws.send(JSON.stringify({ type: 'message', text: '/compact', sessionId: claudeMultiSession.sessionId, mode: 'yolo', agent: 'claude' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === claudeMultiSession.sessionId);
+    const storedClaudeCompacted = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${claudeMultiSession.sessionId}.json`), 'utf8'));
+    assert(storedClaudeCompacted.contextUsage?.contextTokens === 5762, `Claude /compact should refresh watermark to post_tokens=5762 (got ${storedClaudeCompacted.contextUsage?.contextTokens})`);
+
+    // 历史脏数据校准：模拟旧版落盘了 2,733,134（1366%）的 Claude 会话，load_session 时从原生 transcript jsonl 自动校正为真实单次水位
+    const fakeClaudeProjDir = path.join(homeDir, '.claude', 'projects', '-fake-calib');
+    mkdirp(fakeClaudeProjDir);
+    fs.writeFileSync(path.join(fakeClaudeProjDir, `${storedClaudeCompacted.claudeSessionId}.jsonl`), [
+      JSON.stringify({ type: 'assistant', message: { model: 'glm-5.3', usage: { input_tokens: 512, cache_read_input_tokens: 60032, cache_creation_input_tokens: 0, output_tokens: 100 } } }),
+      '',
+    ].join('\n'));
+    storedClaudeCompacted.contextUsage = { contextTokens: 2733134, windowTokens: 200000 };
+    fs.writeFileSync(path.join(sessionsDir, `${claudeMultiSession.sessionId}.json`), JSON.stringify(storedClaudeCompacted, null, 2));
+    ws.send(JSON.stringify({ type: 'load_session', sessionId: claudeMultiSession.sessionId }));
+    const calibratedInfo = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === claudeMultiSession.sessionId);
+    assert(calibratedInfo.contextUsage?.contextTokens === 60544, `load_session should calibrate stale 2733134 watermark from jsonl to 60544 (got ${calibratedInfo.contextUsage?.contextTokens})`);
+    ws.send(JSON.stringify({ type: 'delete_session', sessionId: claudeMultiSession.sessionId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list' && !msg.sessions.some((s) => s.id === claudeMultiSession.sessionId));
+    ws.send(JSON.stringify({ type: 'load_session', sessionId: claudeImageSession.sessionId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === claudeImageSession.sessionId);
     const claudeSessionIdBeforeMode = storedClaudeSession.claudeSessionId;
 
     // Mode switching must not clear Claude runtime session id (resume should keep context).
@@ -988,7 +1072,7 @@ async function main() {
     assert(sql(codexFixture.stateDb, `select count(*) from threads where id='${codexFixture.threadId}'`) === '0', 'Deleting Codex session did not remove thread row');
 
     // ===== Antigravity (agy) 接入回归 =====
-    // 前置 1：激活的 claude 模板是非 gemini 模型（模拟生产中 claude 用韦佬-GLM）
+    // 前置 1：激活的 claude 模板是非 gemini 模型（模拟生产中 claude 用非 gemini 模板）
     ws.send(JSON.stringify({
       type: 'save_model_config',
       config: {
@@ -1005,7 +1089,7 @@ async function main() {
             name: 'Gemini Regression',
             apiKey: 'sk-gemini-regression',
             apiBase: 'https://gemini.example.com',
-            defaultModel: 'gemini-4-neon',
+            defaultModel: 'gemini-2.5-pro',
           },
         ],
       },
@@ -1023,7 +1107,7 @@ async function main() {
             name: 'Agy Regression',
             apiKey: 'sk-agy-regression',
             apiBase: 'https://agy-gemini.example.com',
-            defaultModel: 'gemini-4-neon',
+            defaultModel: 'gemini-2.5-pro',
           },
         ],
       },
@@ -1034,43 +1118,51 @@ async function main() {
     assert(agyCfgTpl.apiBase === 'https://agy-gemini.example.com', 'agy config ack should echo apiBase');
     await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /Antigravity 配置已保存/.test(msg.message || ''));
 
-    // 掩码往返：把回包里已掩码的 apiKey 原样存回去（前端"不改 Key 直接保存"的流程），
-    // 服务端应保留磁盘上的原始 Key——后面 new_session 能正常建出可用会话即为验证
+    // 掩码往返 + 模板重命名：重命名模板且 apiKey 仍为掩码时，必须保留磁盘上的原始 Key
     ws.send(JSON.stringify({
       type: 'save_agy_config',
-      config: agyCfgAck.config,
+      config: {
+        activeTemplate: 'Agy Regression Renamed',
+        templates: [{
+          name: 'Agy Regression Renamed',
+          originalName: 'Agy Regression',
+          apiKey: agyCfgTpl.apiKey,
+          apiBase: agyCfgTpl.apiBase,
+          defaultModel: agyCfgTpl.defaultModel,
+        }],
+      },
     }));
-    await nextMessage(messages, ws, (msg) => msg.type === 'agy_config' && (msg.config?.templates || []).length === 1);
+    await nextMessage(messages, ws, (msg) => msg.type === 'agy_config' && msg.config?.activeTemplate === 'Agy Regression Renamed');
     await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /Antigravity 配置已保存/.test(msg.message || ''));
     const agyStoredCfg = JSON.parse(fs.readFileSync(path.join(configDir, 'agy.json'), 'utf8'));
-    assert(agyStoredCfg.templates?.[0]?.apiKey === 'sk-agy-regression', `masked save round-trip should preserve the stored apiKey (got ${agyStoredCfg.templates?.[0]?.apiKey})`);
+    assert(agyStoredCfg.templates?.[0]?.apiKey === 'sk-agy-regression', `masked rename round-trip should preserve the stored apiKey (got ${agyStoredCfg.templates?.[0]?.apiKey})`);
+
+    // 首条消息直建 agy 会话（不走 new_session）：应正确绑定 agyTemplate 与默认模型
+    ws.send(JSON.stringify({ type: 'message', text: 'first direct agy message', mode: 'yolo', agent: 'agy' }));
+    const directAgySession = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'agy' && msg.title === 'first direct agy message');
+    assert(directAgySession.model === 'gemini-2.5-pro', `first-message agy session should inherit defaultModel (got ${directAgySession.model})`);
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === directAgySession.sessionId);
+    const directAgyStored = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${directAgySession.sessionId}.json`), 'utf8'));
+    assert(directAgyStored.agyTemplate === 'Agy Regression Renamed', `first-message agy session should bind agyTemplate (got ${directAgyStored.agyTemplate})`);
+    ws.send(JSON.stringify({ type: 'delete_session', sessionId: directAgySession.sessionId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list' && !msg.sessions.some((s) => s.id === directAgySession.sessionId));
 
     const agyCwd = path.join(tempRoot, 'agy-space');
     mkdirp(agyCwd);
     ws.send(JSON.stringify({ type: 'new_session', agent: 'agy', cwd: agyCwd, mode: 'yolo' }));
     const agySession = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'agy' && msg.cwd === agyCwd);
-    assert(agySession.model === 'gemini-4-neon', `agy new_session model should follow the dedicated agy config, not the claude template list (got ${agySession.model})`);
+    assert(agySession.model === 'gemini-2.5-pro', `agy new_session model should follow the dedicated agy config, not the claude template list (got ${agySession.model})`);
 
-    // agy 无 /compact：拦截并友好提示（不得字面执行一轮）
+    // /compact（空上下文）：尚未建立 agyConversationId 时友好提示
     ws.send(JSON.stringify({ type: 'message', text: '/compact', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
-    const agyCompactRefusal = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /agy 暂不支持 \/compact/.test(msg.message || ''));
-    assert(/没有上下文压缩命令/.test(agyCompactRefusal.message || ''), 'agy /compact refusal should explain there is no compact command');
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /尚未建立 Antigravity 上下文/.test(msg.message || ''));
 
     // /model 校验：非 gemini 拒绝；无参回显当前模板模型
     ws.send(JSON.stringify({ type: 'message', text: '/model gpt-5.5', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
     await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /agy 只支持 gemini 系列模型/.test(msg.message || ''));
     ws.send(JSON.stringify({ type: 'message', text: '/model', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
     const agyModelShow = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /当前 agy 模型/.test(msg.message || ''));
-    assert(/gemini-4-neon/.test(agyModelShow.message || ''), 'agy /model without args should echo the current template model');
-
-    // 图片附件拦截（agy v1 无图片注入通道；file 类附件不受影响）
-    const agyImage = await uploadAttachment(port, token, {
-      filename: 'agy-test.png',
-      mime: 'image/png',
-      data: Buffer.from('agy-image'),
-    });
-    ws.send(JSON.stringify({ type: 'message', text: 'agy image should be rejected', sessionId: agySession.sessionId, attachments: [agyImage], mode: 'yolo', agent: 'agy' }));
-    await nextMessage(messages, ws, (msg) => msg.type === 'error' && /agy 暂不支持图片附件/.test(msg.message || ''));
+    assert(/gemini-2\.5-pro/.test(agyModelShow.message || ''), 'agy /model without args should echo the current template model');
 
     // 首轮：init 回写 agyConversationId → 工具调用 + 流式回复 + 水位快照
     // （mock 确定性口径：input 500 + cache_read 300 = 800，Gemini 并列相加；窗口常量 1M）
@@ -1091,22 +1183,101 @@ async function main() {
     const agyLastAssistant = (agyStored.messages || []).filter((m) => m.role === 'assistant').pop();
     assert(/Antigravity mock \(resume=false\): first agy prompt with pwd/.test(agyLastAssistant?.content || ''), 'agy streamed deltas should accumulate into the full assistant message');
 
+    // 图片附件支持：通过 --add-dir 授权附件目录并引导 agy 用 read_file 查看图片
+    const agyImage = await uploadAttachment(port, token, {
+      filename: 'agy-test.png',
+      mime: 'image/png',
+      data: Buffer.from('agy-image'),
+    });
+    ws.send(JSON.stringify({ type: 'message', text: 'describe agy image', sessionId: agySession.sessionId, attachments: [agyImage], mode: 'plan', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+    const agyAfterImage = JSON.parse(fs.readFileSync(agySessionPath, 'utf8'));
+    const agyImageAssistant = (agyAfterImage.messages || []).filter((m) => m.role === 'assistant').pop();
+    assert(/agy-test\.png/.test(agyImageAssistant?.content || '') && /read_file/.test(agyImageAssistant?.content || ''), `agy image message should instruct read_file with uploaded image path (got ${agyImageAssistant?.content})`);
+    const agyImageSpawn = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.includes('"event":"process_spawn"') && line.includes(agySession.sessionId.slice(0, 8)) && line.includes('"agent":"agy"'))
+      .pop() || '';
+    assert(agyImageSpawn.includes('--add-dir'), 'agy image message should pass --add-dir for attachments directory');
+
+    // agy 原生 /compact：checkpoint 透传 + 清除旧高水位快照 + result.status=SUCCESS 且 stderr 带 warning 时不得误判报错
+    ws.send(JSON.stringify({ type: 'message', text: '/compact', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /Antigravity \/compact/.test(msg.message || ''));
+    const agyCheckpointMsg = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && msg.kind === 'compact' && /上下文已压缩/.test(msg.message || ''));
+    assert(agyCheckpointMsg.kind === 'compact', 'agy checkpoint step should surface as kind=compact system_message');
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /已执行 Antigravity \/compact/.test(msg.message || ''));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+    assert(!messages.some((m) => m.type === 'error' && /warning: run ended with no output/.test(m.message || '')), 'agy /compact stderr warning must NOT be misclassified as an error');
+    const agyAfterCompact = JSON.parse(fs.readFileSync(agySessionPath, 'utf8'));
+    assert(agyAfterCompact.contextUsage === null, `agy /compact checkpoint should clear stale contextUsage watermark (got ${JSON.stringify(agyAfterCompact.contextUsage)})`);
+
+    // 恢复一条正常对话写入 800 水位，再验证全 0 usage 防归零
+    ws.send(JSON.stringify({ type: 'message', text: 'restore agy watermark after compact', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+    const agyRestored = JSON.parse(fs.readFileSync(agySessionPath, 'utf8'));
+    assert(agyRestored.contextUsage?.contextTokens === 800, `agy post-compact turn should write fresh watermark 800 (got ${agyRestored.contextUsage?.contextTokens})`);
+
+    // agy 自动压缩重试（context limit → /compact → 重放原消息）
+    const agyAutoCompactCwd = path.join(tempRoot, 'agy-auto-compact');
+    mkdirp(agyAutoCompactCwd);
+    ws.send(JSON.stringify({ type: 'new_session', agent: 'agy', cwd: agyAutoCompactCwd, mode: 'yolo' }));
+    const agyAutoSession = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'agy' && msg.cwd === agyAutoCompactCwd);
+    ws.send(JSON.stringify({ type: 'message', text: 'warm up agy auto compact', sessionId: agyAutoSession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agyAutoSession.sessionId);
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger agy context limit', sessionId: agyAutoSession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /正在按 Antigravity \/compact 自动压缩/.test(msg.message || ''));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agyAutoSession.sessionId); // fail done
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /已执行 Antigravity \/compact/.test(msg.message || ''));
+    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /按 Antigravity 压缩检查点继续执行/.test(msg.message || ''));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agyAutoSession.sessionId); // compact done
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agyAutoSession.sessionId); // replay done
+    const agyAutoStored = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${agyAutoSession.sessionId}.json`), 'utf8'));
+    const agyAutoReplay = (agyAutoStored.messages || []).filter((m) => m.role === 'assistant').pop();
+    assert(/trigger agy context limit/.test(agyAutoReplay?.content || ''), `agy auto compact should replay the original prompt (got ${agyAutoReplay?.content})`);
+    ws.send(JSON.stringify({ type: 'delete_session', sessionId: agyAutoSession.sessionId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list' && !msg.sessions.some((s) => s.id === agyAutoSession.sessionId));
+
+    // 水位防归零：收到全 0 usage 时不得覆写已有的 800 水位
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger agy zero usage', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+    const agyAfterZeroUsage = JSON.parse(fs.readFileSync(agySessionPath, 'utf8'));
+    assert(agyAfterZeroUsage.contextUsage?.contextTokens === 800, `agy zero usage must not overwrite existing contextUsage (got ${agyAfterZeroUsage.contextUsage?.contextTokens})`);
+
+    // 单 DONE 工具补全 + tool_info.error 展示 + result.response 兜底
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger agy done only tool', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    const agyDoneOnlyStart = await nextMessage(messages, ws, (msg) => msg.type === 'tool_start' && msg.name === 'read_file');
+    const agyDoneOnlyEnd = await nextMessage(messages, ws, (msg) => msg.type === 'tool_end' && msg.toolUseId === agyDoneOnlyStart.toolUseId);
+    assert(/NOT_FOUND.*file does not exist/.test(agyDoneOnlyEnd.result || ''), `agy tool_info.error should format cleanly (got ${agyDoneOnlyEnd.result})`);
+    await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /Fallback from result\.response/.test(msg.text || ''));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+
+    // 仅工具调用无回复文本时：工具记录也必须落盘不丢失
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger agy tools only', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+    const agyAfterToolsOnly = JSON.parse(fs.readFileSync(agySessionPath, 'utf8'));
+    const lastToolOnlyMsg = (agyAfterToolsOnly.messages || []).slice(-1)[0];
+    assert(lastToolOnlyMsg?.role === 'assistant' && (lastToolOnlyMsg.toolCalls || []).length === 1, 'tool-only assistant turn must still be persisted to session.messages');
+
     // spawn 参数：--settings 内联 modelProvider、模板模型、yolo 权限旗标、stream-json 输出
     const agySpawnLine = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
       .trim()
       .split('\n')
       .filter((line) => line.includes('"event":"process_spawn"') && line.includes(agySession.sessionId.slice(0, 8)) && line.includes('"agent":"agy"'))
-      .pop() || '';
+      .shift() || '';
     // process.log 行本身是 JSON，args 内的引号以 \" 转义形态出现
     assert(agySpawnLine.includes('--settings {\\"modelProvider\\":\\"gemini\\"}'), 'agy spawn should inline modelProvider settings');
-    assert(agySpawnLine.includes('--model gemini-4-neon'), 'agy spawn should carry the template gemini model');
+    assert(agySpawnLine.includes('--model gemini-2.5-pro'), 'agy spawn should carry the template gemini model');
     assert(agySpawnLine.includes('--dangerously-skip-permissions'), 'agy yolo mode should skip permission prompts');
     assert(agySpawnLine.includes('--output-format stream-json'), 'agy spawn should request stream-json output');
 
-    // /init：agy 无内建命令，cc-web 喂通用任务书 → AGENTS.md 落盘
+    // /init：agy 无内建命令，cc-web 喂通用任务书（提及 Antigravity）→ AGENTS.md 落盘
     ws.send(JSON.stringify({ type: 'message', text: '/init', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
     await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /AGENTS\.md/.test(msg.message || ''));
     await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
+    const agyAfterInit = JSON.parse(fs.readFileSync(agySessionPath, 'utf8'));
+    const agyInitAssistant = (agyAfterInit.messages || []).filter((m) => m.role === 'assistant').pop();
+    assert(/Antigravity session/.test(agyInitAssistant?.content || ''), `agy /init prompt should identify as an Antigravity session, not Codex (got ${agyInitAssistant?.content})`);
     assert(fs.existsSync(path.join(agyCwd, 'AGENTS.md')), 'agy /init should generate AGENTS.md in the workspace');
 
     // 第二轮（plan 模式）：-r 复用 conversation id 续聊
@@ -1121,6 +1292,38 @@ async function main() {
     assert(agyResumeSpawn.includes(`-r ${agyStored.agyConversationId}`), 'agy second run should resume with -r <agyConversationId>');
     assert(agyResumeSpawn.includes('--mode plan'), 'agy plan mode should map to --mode plan');
 
+    // Claude 模型配置变更不得重映射 agy 会话的 model
+    ws.send(JSON.stringify({
+      type: 'save_model_config',
+      config: {
+        mode: 'custom',
+        activeTemplate: 'Claude Remap Guard',
+        templates: [{
+          name: 'Claude Remap Guard',
+          apiKey: 'sk-claude-guard',
+          apiBase: 'https://claude.example.com',
+          opusModel: 'gemini-2.5-pro',
+        }],
+      },
+    }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'model_config' && msg.config?.activeTemplate === 'Claude Remap Guard');
+    ws.send(JSON.stringify({
+      type: 'save_model_config',
+      config: {
+        mode: 'custom',
+        activeTemplate: 'Claude Remap Guard',
+        templates: [{
+          name: 'Claude Remap Guard',
+          apiKey: 'sk-claude-guard',
+          apiBase: 'https://claude.example.com',
+          opusModel: 'claude-opus-remapped',
+        }],
+      },
+    }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'model_config' && msg.config?.templates?.[0]?.opusModel === 'claude-opus-remapped');
+    const agyAfterClaudeRemap = JSON.parse(fs.readFileSync(agySessionPath, 'utf8'));
+    assert(agyAfterClaudeRemap.model === 'gemini-2.5-pro', `saving Claude model config must NOT remap agy session model (got ${agyAfterClaudeRemap.model})`);
+
     // 出错陷阱：API 报错但 exit 0 + 无 NDJSON 事件 + stderr → rawCompletionError 兜底判错
     // （UI 不得显示"任务完成却无任何输出"）
     ws.send(JSON.stringify({ type: 'message', text: 'trigger agy api error', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
@@ -1128,22 +1331,30 @@ async function main() {
     assert(/Upstream model overloaded/.test(agyError.message || ''), 'agy exit-0 stderr error should surface via rawCompletionError fallback');
     await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === agySession.sessionId);
 
-    // 删除会话：仅清 cc-web 记录（agy 本地对话存储无联动删除，对照 Codex 的三处清理）
-    ws.send(JSON.stringify({ type: 'delete_session', sessionId: agySession.sessionId }));
-    await nextMessage(messages, ws, (msg) => msg.type === 'session_list' && !msg.sessions.some((s) => s.id === agySession.sessionId));
-    assert(!fs.existsSync(agySessionPath), 'Deleting agy session did not remove session JSON');
-
-    // 清空 agy 专属配置 → 拒绝创建 agy 会话（而不是建出用不了的会话）；
-    // claude 模板列表里仍有 gemini 模板也救不了——agy 只认自己的配置
+    // 清空 agy 专属配置 → 既有会话发消息被前置校验拒绝且不把消息写进历史；new_session 同样拒绝
+    const agyMsgCountBeforeReject = JSON.parse(fs.readFileSync(agySessionPath, 'utf8')).messages.length;
     ws.send(JSON.stringify({
       type: 'save_agy_config',
       config: { activeTemplate: '', templates: [] },
     }));
     await nextMessage(messages, ws, (msg) => msg.type === 'agy_config' && (msg.config?.templates || []).length === 0);
     await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /Antigravity 配置已保存/.test(msg.message || ''));
+    ws.send(JSON.stringify({ type: 'message', text: 'rejected without template', sessionId: agySession.sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'error' && /Antigravity API 配置/.test(msg.message || ''));
+    const agyMsgCountAfterReject = JSON.parse(fs.readFileSync(agySessionPath, 'utf8')).messages.length;
+    assert(agyMsgCountAfterReject === agyMsgCountBeforeReject, 'rejected agy message must NOT be persisted to session.messages');
+
+    // 删除会话：仅清 cc-web 记录（agy 本地对话存储无联动删除，对照 Codex 的三处清理）
+    ws.send(JSON.stringify({ type: 'delete_session', sessionId: agySession.sessionId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list' && !msg.sessions.some((s) => s.id === agySession.sessionId));
+    assert(!fs.existsSync(agySessionPath), 'Deleting agy session did not remove session JSON');
+
+    // 无可用 agy 模板时，new_session 与首条消息建会话均应拒绝
     ws.send(JSON.stringify({ type: 'new_session', agent: 'agy', cwd: agyCwd, mode: 'yolo' }));
     await nextMessage(messages, ws, (msg) => msg.type === 'error' && /Antigravity API 配置/.test(msg.message || ''));
-    assert(true, 'agy new_session without a usable agy template should be rejected');
+    ws.send(JSON.stringify({ type: 'message', text: 'direct msg without template', mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'error' && /Antigravity API 配置/.test(msg.message || ''));
+    assert(true, 'agy new_session and first-message without a usable agy template should be rejected');
 
     // 恢复 local 模式，不污染后续断言的模型配置状态
     ws.send(JSON.stringify({
@@ -1207,6 +1418,16 @@ async function main() {
 
     ws.close();
     console.log('Regression checks passed.');
+  }).finally(() => {
+    try { fs.rmSync(tempRoot, { recursive: true, force: true }); } catch {}
+    // 清理本次测试遗留的 mock 状态标记文件（仅清当前进程运行产生的 tmp 标记）
+    try {
+      for (const name of fs.readdirSync(os.tmpdir())) {
+        if (/^(cc-web-mock-(claude|codex)-|mock-agy-compact-)/.test(name)) {
+          try { fs.unlinkSync(path.join(os.tmpdir(), name)); } catch {}
+        }
+      }
+    } catch {}
   });
 
   // Standalone auth-store unit tests: absoluteExpiresAt migration paths
@@ -1658,7 +1879,7 @@ async function testRobustnessHardening() {
   // Static scan: atomicWriteJson helper + usage in critical save paths
   const serverJs = fs.readFileSync(path.join(REPO_DIR, 'server.js'), 'utf8');
   assert(/function atomicWriteJson\(/.test(serverJs), 'server.js must define atomicWriteJson helper');
-  for (const fn of ['saveSession', 'saveBannedIPs', 'saveNotifyConfig', 'saveModelConfig', 'saveCodexConfig', 'saveDevConfig', 'saveAttachmentMeta']) {
+  for (const fn of ['saveSession', 'saveBannedIPs', 'saveNotifyConfig', 'saveModelConfig', 'saveCodexConfig', 'saveAgyConfig', 'saveDevConfig', 'saveAttachmentMeta']) {
     assert(new RegExp(`function ${fn}\\([\\s\\S]{0,300}atomicWriteJson\\(`).test(serverJs), `${fn} must use atomicWriteJson`);
   }
   // killProcess must use process.kill(-pid) for process-group targeting on Linux

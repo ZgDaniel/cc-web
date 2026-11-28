@@ -1,11 +1,31 @@
 # 更新记录
 
+## v1.7.1
+
+### 新功能
+
+- **Antigravity（agy）原生 `/compact` 与图片视觉支持**：放开 agy 原生 `/compact`（支持可选摘要指令 `/compact [说明]`）及上下文超限自动压缩重试链路；透传 `checkpoint` 步骤为 `◎ 上下文已压缩` 系统提示；支持向 agy 发送图片附件（通过 `--add-dir` 授权附件目录并引导 `read_file` 原生视觉查看，兼容 yolo / plan / default 权限模式）
+- **通知 AI 摘要新增 Antigravity 源**：设置 → 通知配置的 AI 摘要支持选择 `Antigravity (agy)`（走 Gemini 原生 `generateContent` 接口）
+
+### 修复
+
+- **根治三端上下文窗口水位超过 100% 虚高问题（Claude / Codex / agy）**：
+  - **Claude**：此前将 `result.usage`（整轮多次工具调用的累计消费）当成上下文水位，导致出现 110%～1366% 虚高。现改为优先取原生 transcript JSONL 最后一条有效主线 `assistant`（跳过 sidechain / 合成错误 / 全 0）或 `compact_boundary.postTokens`；窗口上限优先取 CLI `result.modelUsage[model].contextWindow`（自动识别 `[1m]`），流式主线 `assistant` 即时推进水位，`/compact` 后按 `post_tokens` 立即刷新
+  - **Codex**：此前 `turn.completed.usage.input_tokens` 同样是整轮多步累计值，现优先读 rollout JSONL 最后一条 `token_count` 的 `last_token_usage.input_tokens` 与 `model_context_window`，禁止用 0 覆写已有水位，压缩时清空旧高水位
+  - **Antigravity（agy）**：防零值覆写已有水位，执行 `/compact`（`checkpoint DONE`）后清空旧高水位快照，避免继续停留压缩前的红色比例
+  - **历史脏数据自动校准**：加载历史 Claude/Codex 静态会话时，自动从磁盘原生 transcript/rollout 校准真实单次水位并写回；配置文件窗口解析改为按 `mtime` 缓存支持热生效
+- **Antigravity（agy）集成体验与稳定性修复**：
+  - 修复 `handleProcessComplete` 先判错后读尾部日志导致快速退出（如 `/compact`）遗漏 `result` 事件、并把 benign stderr warning 误判为报错的问题
+  - 修复仅工具调用无回复文本时助手消息未落盘、无前置 `ACTIVE` 的短工具调用丢失、`tool_info.error` 原始 JSON 堆砌与无流式 `text_delta` 时遗漏 `result.response` 的问题
+  - 修复首个消息建 agy 会话校验失败仍污染历史、保存 Claude 模型配置误改 agy 会话模型、agy 模板改名丢失掩码 API Key、获取模型列表缺少 `agy.json` 兜底、取消新建模板下拉框卡在 `__new__` 及保存失败仍乐观弹绿色“已保存”等问题
+  - 修复 agy `/init` 任务书措辞（区分 Antigravity 与 Codex）、补齐 agy 头像样式并同步 `/help` 文案
+
 ## v1.7.0
 
 ### 新功能
 
 - **Antigravity（agy）接入，成为第三个 Agent**：新建会话下拉中可选 Antigravity（与 Claude / Codex 并列）。基于 Gemini 原生协议（`--settings` 内联 `modelProvider` + `GEMINI_API_KEY` / `GOOGLE_GEMINI_BASE_URL` 环境变量注入，不落盘、不依赖全局配置）；支持流式回复、工具调用展示、上下文窗口水位（Gemini 口径：input 与 cache_read 并列相加，窗口常量 1M）；多轮对话用 `-r <conversation_id>` 续聊；权限模式映射 yolo→`--dangerously-skip-permissions`、plan→`--mode plan`、default→`--mode accept-edits`；`/model` 支持 gemini 系列模型切换（非 gemini 拒绝），`/init` 复用通用任务书生成 AGENTS.md；v1 暂不支持图片附件（发送时友好拦截）与 `/compact`（拦截并提示）
-- **Antigravity 独立 API 配置**：设置面板新增「Antigravity API 配置」区块（Codex 区块下方），与 Claude 模板、Codex profile 完全独立互不影响；配置存 `config/agy.json`（`{ activeTemplate, templates: [{name, apiKey, apiBase, defaultModel}] }`，0600 权限原子写）。**首次启动自动初始化**：从 Claude 模板列表复制名为「Carbon」的模板作为唯一模板并激活（找不到则为空配置，由界面引导填写）。模板默认模型必须为 gemini 系列（前后端双重校验）；已建会话绑定建会话时的模板，之后改配置不影响旧会话；API Key 界面全程掩码显示，不改则保留原值
+- **Antigravity 独立 API 配置**：设置面板新增「Antigravity API 配置」区块（Codex 区块下方），与 Claude 模板、Codex profile 完全独立互不影响；配置存 `config/agy.json`（`{ activeTemplate, templates: [{name, apiKey, apiBase, defaultModel}] }`，0600 权限原子写）。**首次启动自动初始化**：从已有模板列表自动复制可用的 Gemini 模板作为初始模板并激活（找不到则为空配置，由界面引导填写）。模板默认模型必须为 gemini 系列（前后端双重校验）；已建会话绑定建会话时的模板，之后改配置不影响旧会话；API Key 界面全程掩码显示，不改则保留原值
 - agy 无可用模板（未配置 / 字段不齐 / 非 gemini 模型）时拒绝创建会话并明确提示，不再建出用不了的会话；agy 上游报错但进程 exit 0 的场景（错误只落 stderr）也能正确判错提示，不会出现「任务完成却无输出」
 
 ## v1.6.1

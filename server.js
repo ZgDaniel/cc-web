@@ -30,7 +30,14 @@ const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { WebSocketServer } = require('ws');
 const { createAgentRuntime } = require('./lib/agent-runtime');
-const { estimateClaudeContextUsage, shouldPreemptiveCompact, resolveClaudeContextWindow, resolveCodexContextWindow, readCodexModelContextWindow } = require('./lib/context-usage');
+const {
+  estimateClaudeContextUsage,
+  estimateCodexContextUsage,
+  shouldPreemptiveCompact,
+  resolveClaudeContextWindow,
+  resolveCodexContextWindow,
+  readCodexModelContextWindow,
+} = require('./lib/context-usage');
 const { createAuthStore } = require('./lib/auth');
 const { createCodexRolloutStore } = require('./lib/codex-rollouts');
 const { createClientIpResolver } = require('./lib/client-ip');
@@ -128,7 +135,7 @@ function plog(level, event, data = {}) {
 const DEFAULT_SUMMARY_CONFIG = {
   enabled: false,
   trigger: 'background', // 'background' | 'always'
-  apiSource: 'claude',   // 'claude' | 'codex' | 'custom'
+  apiSource: 'claude',   // 'claude' | 'codex' | 'agy' | 'custom'
   apiBase: '',
   apiKey: '',
   model: '',
@@ -230,6 +237,14 @@ function getSummaryApiCredentials(summaryConfig) {
     }
     return null;
   }
+  if (src === 'agy') {
+    const agyCfg = loadAgyConfig();
+    const tpl = resolveAgyTemplate(agyCfg, null);
+    if (tpl && tpl.apiKey && tpl.apiBase) {
+      return { apiBase: tpl.apiBase, apiKey: tpl.apiKey, model: summaryConfig.model || tpl.defaultModel || 'gemini-2.5-pro', protocol: 'gemini' };
+    }
+    return null;
+  }
   if (src === 'custom') {
     if (summaryConfig.apiBase && summaryConfig.apiKey) {
       return { apiBase: summaryConfig.apiBase, apiKey: summaryConfig.apiKey, model: summaryConfig.model || '' };
@@ -243,6 +258,42 @@ function callSummaryApi(creds, prompt) {
   return new Promise((resolve) => {
     try {
       const base = creds.apiBase.replace(/\/+$/, '');
+      if (creds.protocol === 'gemini') {
+        const model = encodeURIComponent(creds.model || 'gemini-2.5-pro');
+        const url = new URL(`${base}/v1beta/models/${model}:generateContent`);
+        const mod = url.protocol === 'https:' ? require('https') : require('http');
+        const body = JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { maxOutputTokens: 1024 },
+        });
+        const req = mod.request(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': creds.apiKey,
+            'Content-Length': Buffer.byteLength(body),
+          },
+          timeout: 20000,
+        }, (res) => {
+          let data = '';
+          res.on('data', c => data += c);
+          res.on('end', () => {
+            try {
+              const json = JSON.parse(data);
+              const parts = json.candidates?.[0]?.content?.parts;
+              const text = Array.isArray(parts) ? parts.map((p) => p?.text || '').join('') : '';
+              resolve({ ok: !!text.trim(), text: text.trim() });
+            } catch {
+              resolve({ ok: false, text: '' });
+            }
+          });
+        });
+        req.on('error', () => resolve({ ok: false, text: '' }));
+        req.on('timeout', () => { req.destroy(); resolve({ ok: false, text: '' }); });
+        req.write(body);
+        req.end();
+        return;
+      }
       const url = new URL(base + '/v1/chat/completions');
       const mod = url.protocol === 'https:' ? require('https') : require('http');
       const model = creds.model || 'claude-opus-4-6';
@@ -909,25 +960,25 @@ function normalizeAgyConfig(raw) {
   };
 }
 
-// 首次启动自动初始化：从 model.json 里找名为 Carbon 的模板复制为唯一模板并激活
-// （用户既定初始状态）；找不到则返回 null（空配置，由设置界面引导填写）。
+// 首次启动自动初始化：从 model.json 里找第一个 defaultModel 为 gemini 系列且填全的模板
+// 复制为唯一模板并激活；找不到则返回 null（空配置，由设置界面引导填写）。
 function initializeAgyConfigFromModelConfig() {
   const modelCfg = loadModelConfig();
-  const carbon = (modelCfg.templates || []).find(
-    (t) => t && t.name === 'Carbon' && t.apiKey && t.apiBase
+  const geminiTpl = (modelCfg.templates || []).find(
+    (t) => t && t.name && t.apiKey && t.apiBase && /^gemini/i.test(String(t.defaultModel || '').trim())
   );
-  if (!carbon) return null;
+  if (!geminiTpl) return null;
   const config = {
-    activeTemplate: 'Carbon',
+    activeTemplate: geminiTpl.name,
     templates: [{
-      name: 'Carbon',
-      apiKey: String(carbon.apiKey),
-      apiBase: String(carbon.apiBase || '').trim(),
-      defaultModel: String(carbon.defaultModel || '').trim(),
+      name: String(geminiTpl.name).trim(),
+      apiKey: String(geminiTpl.apiKey),
+      apiBase: String(geminiTpl.apiBase || '').trim(),
+      defaultModel: String(geminiTpl.defaultModel || '').trim(),
     }],
   };
   saveAgyConfig(config);
-  plog('INFO', 'agy_config_initialized', { activeTemplate: 'Carbon' });
+  plog('INFO', 'agy_config_initialized', { activeTemplate: config.activeTemplate });
   return config;
 }
 
@@ -1548,8 +1599,9 @@ function normalizeSession(session) {
   session.agent = normalizeAgent(session.agent);
   if (!Object.prototype.hasOwnProperty.call(session, 'claudeSessionId')) session.claudeSessionId = null;
   if (!Object.prototype.hasOwnProperty.call(session, 'codexThreadId')) session.codexThreadId = null;
-  // agy 的 resume 标识（init 事件回写的 conversation_id，spawn 时 -r 复用）
+  // agy 的 resume 标识（init 事件回写的 conversation_id，spawn 时 -r 复用）与建会话绑定模板
   if (!Object.prototype.hasOwnProperty.call(session, 'agyConversationId')) session.agyConversationId = null;
+  if (!Object.prototype.hasOwnProperty.call(session, 'agyTemplate')) session.agyTemplate = '';
   if (!Object.prototype.hasOwnProperty.call(session, 'codexHomeDir')) session.codexHomeDir = '';
   if (!Object.prototype.hasOwnProperty.call(session, 'codexRuntimeKey')) session.codexRuntimeKey = '';
   if (!Object.prototype.hasOwnProperty.call(session, 'totalCost')) session.totalCost = 0;
@@ -2060,15 +2112,15 @@ function formatRuntimeError(agent, raw, context = {}) {
 }
 
 function compactStartMessage(agent) {
-  return agent === 'codex'
-    ? '正在执行 Codex /compact 压缩上下文，请稍候…'
-    : '正在执行 Claude 原生 /compact 压缩上下文，请稍候…';
+  if (agent === 'codex') return '正在执行 Codex /compact 压缩上下文，请稍候…';
+  if (agent === 'agy') return '正在执行 Antigravity /compact 压缩上下文，请稍候…';
+  return '正在执行 Claude 原生 /compact 压缩上下文，请稍候…';
 }
 
 function compactDoneMessage(agent) {
-  return agent === 'codex'
-    ? '上下文压缩完成。已执行 Codex /compact，下次继续在同一会话发送即可。'
-    : '上下文压缩完成。已按 Claude Code 原生策略执行 /compact，下次继续在同一会话发送即可。';
+  if (agent === 'codex') return '上下文压缩完成。已执行 Codex /compact，下次继续在同一会话发送即可。';
+  if (agent === 'agy') return '上下文压缩完成。已执行 Antigravity /compact，下次继续在同一会话发送即可。';
+  return '上下文压缩完成。已按 Claude Code 原生策略执行 /compact，下次继续在同一会话发送即可。';
 }
 
 function initStartMessage(agent) {
@@ -2077,10 +2129,11 @@ function initStartMessage(agent) {
   return '正在分析项目并生成 CLAUDE.md ...';
 }
 
-function buildCodexInitPrompt(cwd) {
+function buildAgentsInitPrompt(cwd, agent = 'codex') {
   const targetPath = path.join(cwd || process.cwd(), 'AGENTS.md');
+  const agentPhrase = agent === 'agy' ? 'an Antigravity' : 'a Codex';
   return [
-    'You are running cc-web\'s /init for a Codex session.',
+    `You are running cc-web's /init for ${agentPhrase} session.`,
     'Analyze the current workspace and create or update AGENTS.md at the repository root.',
     `The file path to write is: ${targetPath}`,
     'Requirements:',
@@ -2094,15 +2147,15 @@ function buildCodexInitPrompt(cwd) {
 }
 
 function compactAutoStartMessage(agent) {
-  return agent === 'codex'
-    ? '检测到上下文达到上限，正在按 Codex /compact 自动压缩，然后继续当前任务…'
-    : '检测到上下文达到上限，正在按 Claude Code 原版策略自动执行 /compact，然后继续当前任务…';
+  if (agent === 'codex') return '检测到上下文达到上限，正在按 Codex /compact 自动压缩，然后继续当前任务…';
+  if (agent === 'agy') return '检测到上下文达到上限，正在按 Antigravity /compact 自动压缩，然后继续当前任务…';
+  return '检测到上下文达到上限，正在按 Claude Code 原版策略自动执行 /compact，然后继续当前任务…';
 }
 
 function compactAutoResumeMessage(agent) {
-  return agent === 'codex'
-    ? '检测到上一条请求因上下文过大失败，现已按 Codex 压缩计划继续执行。'
-    : '检测到上一条请求因上下文过大失败，现已自动按压缩计划继续执行。';
+  if (agent === 'codex') return '检测到上一条请求因上下文过大失败，现已按 Codex 压缩计划继续执行。';
+  if (agent === 'agy') return '检测到上一条请求因上下文过大失败，现已按 Antigravity 压缩检查点继续执行。';
+  return '检测到上一条请求因上下文过大失败，现已自动按压缩计划继续执行。';
 }
 
 function isContextLimitError(agent, raw) {
@@ -2150,6 +2203,13 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   const pendingRetry = pendingCompactRetries.get(sessionId) || null;
   let contextLimitExceeded = false;
 
+  // 先把 output.jsonl 剩余内容读完并停掉 tailer，确保 entry.fullText / entry.toolCalls /
+  // entry.lastError / entry.agyResultSuccess 已包含子进程退出前最后几行事件（如短任务/compact 的 result）
+  if (entry.tailer) {
+    entry.tailer.readNew();
+    entry.tailer.stop();
+  }
+
   // Read stderr for error clues
   let stderrSnippet = '';
   try {
@@ -2164,10 +2224,10 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     ((typeof exitCode === 'number' && exitCode !== 0) || (!!signal && signal !== 'SIGTERM'))
       ? (stderrSnippet || null)
       // agy 特例：API 报错（鉴权失败/超时/模型不存在）时 exit code 仍可能为 0，
-      // 且不产生任何 NDJSON 事件（AGY_ERROR 文本只落 stderr）。按
-      // "exit 0 + 无回复文本 + 无工具调用 + 有 stderr" 兜底判错，
-      // 否则 UI 会显示任务完成却无任何输出
-      : (entry.agent === 'agy' && !entry.fullText && !(entry.toolCalls || []).length && stderrSnippet)
+      // 且不产生任何 NDJSON result(SUCCESS) 事件（AGY_ERROR 文本只落 stderr）。
+      // 若已收到 result.status === 'SUCCESS'（如 /compact 成功无文本输出但 stderr 打印 warning），
+      // 则不得误判为报错。
+      : (entry.agent === 'agy' && !entry.agyResultSuccess && !entry.fullText && !(entry.toolCalls || []).length && stderrSnippet)
         ? stderrSnippet
         : null
   );
@@ -2193,12 +2253,6 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     requestTooLarge: contextLimitExceeded,
   });
 
-  // Final read
-  if (entry.tailer) {
-    entry.tailer.readNew();
-    entry.tailer.stop();
-  }
-
   const pendingSlash = pendingSlashCommands.get(sessionId) || null;
   if (pendingSlash) pendingSlashCommands.delete(sessionId);
   // P2 护栏解除：一次正常（非 slash 注入）运行完成 = 预防压缩 → 重放 的完整闭环走通，
@@ -2220,10 +2274,11 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     saveSession(session);
     completionError = null;
   }
-  if (session && entry.fullText) {
+  // 落盘结果：有回复文本或有工具调用时均保存（避免长工具轮被中断后刷新页面丢失全部工具记录）
+  if (session && (entry.fullText || (entry.toolCalls && entry.toolCalls.length > 0))) {
     const msg = {
       role: 'assistant',
-      content: entry.fullText,
+      content: entry.fullText || '',
       toolCalls: entry.toolCalls || [],
       timestamp: new Date().toISOString(),
     };
@@ -2269,8 +2324,8 @@ function handleProcessComplete(sessionId, exitCode, signal) {
       }
     }
 
-    // 自动压缩重放仅 Claude/Codex 有对应命令；agy 无 /compact（命中也不喂字面命令跑一轮）
-    if (contextLimitExceeded && !pendingSlash && session && getRuntimeSessionId(session) && entry.agent !== 'agy') {
+    // Claude / Codex / Antigravity 均支持原生 /compact：检测到上下文超限时自动压缩并重放原消息
+    if (contextLimitExceeded && !pendingSlash && session && getRuntimeSessionId(session)) {
       pendingCompactRetries.set(sessionId, { text: pendingRetry?.text || '', mode: pendingRetry?.mode || session.permissionMode || 'yolo', reason: 'auto' });
       wsSend(entry.ws, { type: 'system_message', message: compactAutoStartMessage(entry.agent || 'claude') });
       shouldAutoCompact = true;
@@ -2422,10 +2477,10 @@ function recoverProcesses() {
               processRuntimeEvent(tempEntry, event, sessionId);
             } catch {}
           }
-          if (session && tempEntry.fullText) {
+          if (session && (tempEntry.fullText || (tempEntry.toolCalls && tempEntry.toolCalls.length > 0))) {
             session.messages.push({
               role: 'assistant',
-              content: tempEntry.fullText,
+              content: tempEntry.fullText || '',
               toolCalls: tempEntry.toolCalls || [],
               timestamp: new Date().toISOString(),
             });
@@ -2818,7 +2873,7 @@ function handleSaveNotifyConfig(ws, newConfig) {
   merged.summary = {
     enabled: !!ns.enabled,
     trigger: ['background', 'always'].includes(ns.trigger) ? ns.trigger : (cs.trigger || 'background'),
-    apiSource: ['claude', 'codex', 'custom'].includes(ns.apiSource) ? ns.apiSource : (cs.apiSource || 'claude'),
+    apiSource: ['claude', 'codex', 'agy', 'custom'].includes(ns.apiSource) ? ns.apiSource : (cs.apiSource || 'claude'),
     apiBase: ns.apiBase !== undefined ? ns.apiBase : (cs.apiBase || ''),
     apiKey: (ns.apiKey && !ns.apiKey.includes('****')) ? ns.apiKey : (cs.apiKey || ''),
     model: ns.model !== undefined ? ns.model : (cs.model || ''),
@@ -2954,7 +3009,7 @@ function handleSaveModelConfig(ws, newConfig) {
       const sessionId = file.slice(0, -5);
       try {
         const session = loadSession(sessionId);
-        if (!session?.model || session.agent === 'codex') continue;
+        if (!session?.model || !isClaudeSession(session)) continue;
         const tier = modelToTier.get(session.model);
         if (tier && MODEL_MAP[tier] !== session.model) {
           session.model = MODEL_MAP[tier];
@@ -3056,16 +3111,22 @@ function handleSaveAgyConfig(ws, newConfig) {
   for (const tpl of newTemplates) {
     const name = String(tpl?.name || '').trim();
     if (!name) continue;
-    const old = oldTemplates.find((item) => item.name === name);
+    const prevName = String(tpl?.originalName || '').trim();
+    const apiBase = String(tpl?.apiBase || '').trim();
     const rawApiKey = String(tpl?.apiKey || '');
+    // 重命名模板时仍可通过 originalName 或同掩码+apiBase 找回磁盘上的原始 API Key，防止静默清空
+    const old = oldTemplates.find((item) => item.name === name)
+      || (prevName && oldTemplates.find((item) => item.name === prevName))
+      || (rawApiKey.includes('****') && oldTemplates.find((item) => maskSecret(item.apiKey) === rawApiKey && item.apiBase === apiBase))
+      || null;
     const defaultModel = String(tpl?.defaultModel || '').trim();
     if (defaultModel && !/^gemini/i.test(defaultModel)) {
-      return wsSend(ws, { type: 'error', message: `模板「${name}」的默认模型 ${defaultModel} 不是 gemini 系列，agy 只支持 gemini 系列模型（如 gemini-4-neon）。` });
+      return wsSend(ws, { type: 'error', message: `模板「${name}」的默认模型 ${defaultModel} 不是 gemini 系列，agy 只支持 gemini 系列模型（如 gemini-2.5-pro）。` });
     }
     mergedTemplates.push({
       name,
       apiKey: rawApiKey && !rawApiKey.includes('****') ? rawApiKey : (old?.apiKey || ''),
-      apiBase: String(tpl?.apiBase || '').trim(),
+      apiBase,
       defaultModel,
     });
   }
@@ -3169,16 +3230,23 @@ function handleFetchModels(ws, msg) {
   if (apiKey.includes('****')) {
     const modelConfig = loadModelConfig();
     const codexConfig = loadCodexConfig();
+    const agyConfig = loadAgyConfig();
     const savedTemplates = modelConfig.templates || [];
     const savedProfiles = codexConfig.profiles || [];
+    const savedAgyTemplates = agyConfig.templates || [];
     const tpl = (msg.templateName && savedTemplates.find((t) => t.name === msg.templateName))
       || savedTemplates.find((t) => t.apiBase && t.apiBase.replace(/\/+$/, '') === base)
       || null;
     const profile = (msg.profileName && savedProfiles.find((p) => p.name === msg.profileName))
       || savedProfiles.find((p) => p.apiBase && p.apiBase.replace(/\/+$/, '') === base)
       || null;
+    const agyTpl = (msg.agyTemplateName && savedAgyTemplates.find((t) => t.name === msg.agyTemplateName))
+      || (msg.templateName && savedAgyTemplates.find((t) => t.name === msg.templateName))
+      || savedAgyTemplates.find((t) => t.apiBase && t.apiBase.replace(/\/+$/, '') === base)
+      || null;
     if (tpl?.apiKey && !tpl.apiKey.includes('****')) realKey = tpl.apiKey;
     else if (profile?.apiKey && !profile.apiKey.includes('****')) realKey = profile.apiKey;
+    else if (agyTpl?.apiKey && !agyTpl.apiKey.includes('****')) realKey = agyTpl.apiKey;
     else return wsSend(ws, { type: 'fetch_models_result', success: false, message: 'API Key 已脱敏，请重新输入完整 Key' });
   }
 
@@ -3330,9 +3398,9 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         // agy 模型自由输入（须为 gemini 系列），默认跟随 agy 专属配置的激活模板
         if (!modelInput) {
           const current = session?.model || resolveDefaultAgyModel() || '未设置（跟随 Antigravity 配置）';
-          wsSend(ws, { type: 'system_message', message: `当前 agy 模型: ${current}\n用法: /model <gemini 模型名>（如 gemini-4-neon）` });
+          wsSend(ws, { type: 'system_message', message: `当前 agy 模型: ${current}\n用法: /model <gemini 模型名>（如 gemini-2.5-pro）` });
         } else if (!/^gemini/i.test(modelInput)) {
-          wsSend(ws, { type: 'system_message', message: `无效模型: ${modelInput}\nagy 只支持 gemini 系列模型（如 gemini-4-neon）` });
+          wsSend(ws, { type: 'system_message', message: `无效模型: ${modelInput}\nagy 只支持 gemini 系列模型（如 gemini-2.5-pro）` });
         } else {
           if (session) {
             session.model = modelInput;
@@ -3390,18 +3458,15 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         wsSend(ws, { type: 'system_message', message: '当前会话正在处理中，请先等待完成或点击停止，再执行 /compact。' });
         break;
       }
-      // agy 无压缩命令（喂字面 /compact 只会被当普通文本跑一轮），v1 明确提示不支持
-      if (agent === 'agy') {
-        wsSend(ws, { type: 'system_message', message: 'agy 暂不支持 /compact（Antigravity CLI 没有上下文压缩命令）。上下文接近上限时请开新会话。' });
-        break;
-      }
       const runtimeId = getRuntimeSessionId(session);
       if (!runtimeId) {
         wsSend(ws, {
           type: 'system_message',
           message: agent === 'codex'
             ? '当前会话尚未建立 Codex 上下文，暂时无需压缩。'
-            : '当前会话尚未建立 Claude 上下文，暂时无需压缩。',
+            : agent === 'agy'
+              ? '当前会话尚未建立 Antigravity 上下文，暂时无需压缩。'
+              : '当前会话尚未建立 Claude 上下文，暂时无需压缩。',
         });
         break;
       }
@@ -3409,7 +3474,8 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
       wsSend(ws, { type: 'system_message', message: compactStartMessage(agent) });
       preemptCompactGuard.delete(session.id); // 手动 /compact 会重置水位，解除预防压缩护栏
       pendingSlashCommands.set(session.id, { kind: 'compact' });
-      handleMessage(ws, { text: '/compact', sessionId: session.id, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
+      // 支持透传可选附加说明（如 /compact focus on tests）；agy 原生支持 /compact [message]
+      handleMessage(ws, { text: text.trim() || '/compact', sessionId: session.id, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
       break;
     }
 
@@ -3427,7 +3493,7 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
       handleMessage(ws, {
         // agy 与 codex 一样无内建 /init：喂通用英文任务书（生成 AGENTS.md）；
         // 只有 Claude CLI 认识字面 /init
-        text: agent === 'claude' ? '/init' : buildCodexInitPrompt(session.cwd),
+        text: agent === 'claude' ? '/init' : buildAgentsInitPrompt(session.cwd, agent),
         sessionId: session.id,
         mode: session.permissionMode || 'yolo',
       }, { hideInHistory: true });
@@ -3571,8 +3637,8 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
       const base = '可用指令:\n' +
         '/clear — 清除当前会话（含上下文）\n' +
         '/mode [模式] — 查看/切换权限模式（default, plan, yolo）\n' +
-        '/cost — 查看当前会话累计统计\n' +
-        '/goal <条件> — 建立并持续维护目标（Claude 原生；Codex 兼容提示）\n' +
+        '/cost — 查看当前上下文窗口水位\n' +
+        '/goal <条件> — 建立并持续维护目标（Claude / Antigravity 原生；Codex 兼容提示）\n' +
         '/loop <间隔> <提示> — 定期执行提示（如 /loop 10m 检查测试）\n' +
         '/loop off — 停止当前会话的定期执行\n' +
         '/github [指令] — GitHub 操作（读取开发者配置后执行）\n' +
@@ -3584,7 +3650,7 @@ function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         message: agent === 'codex'
           ? base + '\n/model [名称] — 查看/切换 Codex 模型（自由输入）\n/compact — 执行 Codex /compact 压缩上下文\n/init — 分析项目并生成/更新 AGENTS.md'
           : agent === 'agy'
-            ? base + '\n/model [名称] — 查看/切换 agy 模型（gemini 系列，跟随设置的 Antigravity API 配置）\n/init — 分析项目并生成/更新 AGENTS.md'
+            ? base + '\n/model [名称] — 查看/切换 agy 模型（gemini 系列，跟随设置的 Antigravity API 配置）\n/compact [说明] — 执行 Antigravity 原生 /compact 压缩上下文\n/init — 分析项目并生成/更新 AGENTS.md'
             : base + '\n/model [名称] — 查看/切换模型（opus, sonnet, haiku）\n/compact — 执行 Claude 原生上下文压缩（保留压缩计划并可自动续跑）\n/init — 分析项目并生成/更新 CLAUDE.md',
       });
       break;
@@ -3622,7 +3688,7 @@ function handleNewSession(ws, msg) {
   // 避免建出用不了的会话
   const agyTpl = agent === 'agy' ? resolveAgyTemplate(loadAgyConfig(), null) : null;
   if (agent === 'agy' && !agyTpl) {
-    wsSend(ws, { type: 'error', message: 'agy 需要在设置 → Antigravity API 配置中激活一个模板（defaultModel 为 gemini 系列、且填了 API Key 和 API Base，如 Carbon）。' });
+    wsSend(ws, { type: 'error', message: 'agy 需要在设置 → Antigravity API 配置中激活一个模板（defaultModel 为 gemini 系列、且填了 API Key 和 API Base）。' });
     return;
   }
 
@@ -3707,14 +3773,20 @@ function handleLoadSession(ws, sessionId) {
   if (!session) {
     return wsSend(ws, { type: 'error', message: 'Session not found' });
   }
+  let sessionMutated = false;
   if (getSessionAgent(session) === 'claude' && !session.cwd && session.claudeSessionId) {
     const localMeta = resolveClaudeSessionLocalMeta(session.claudeSessionId);
     if (localMeta?.cwd) {
       session.cwd = localMeta.cwd;
       if (!session.importedFrom && localMeta.projectDir) session.importedFrom = localMeta.projectDir;
-      saveSession(session);
+      sessionMutated = true;
     }
   }
+  // 静态会话加载时从原生 transcript / rollout 校准真实单次水位（修复历史累计脏数据）
+  if (!activeProcesses.has(sessionId) && refreshSessionContextUsageFromDisk(session)) {
+    sessionMutated = true;
+  }
+  if (sessionMutated) saveSession(session);
   const { recentMessages, olderChunks } = splitHistoryMessages(session.messages);
   const effectiveCwd = session.cwd || activeProcesses.get(sessionId)?.cwd || null;
 
@@ -4003,26 +4075,35 @@ function handleMessage(ws, msg, options = {}) {
 
   let session;
   if (sessionId) session = loadSession(sessionId);
+  const isNewSession = !session;
   if (!session) {
     const id = crypto.randomUUID();
     const agent = normalizeAgent(msg.agent);
+    const agyTpl = agent === 'agy' ? resolveAgyTemplate(loadAgyConfig(), null) : null;
+    if (agent === 'agy' && !agyTpl) {
+      return wsSend(ws, { type: 'error', message: 'agy 需要在设置 → Antigravity API 配置中激活一个模板（defaultModel 为 gemini 系列、且填了 API Key 和 API Base）。' });
+    }
     const resolvedCwd = agent === 'claude' ? (process.env.HOME || process.env.USERPROFILE || process.cwd()) : null;
-	    session = {
-	      id,
-	      title: derivedTitle,
-	      created: new Date().toISOString(),
-	      updated: new Date().toISOString(),
-	      agent,
-	      claudeSessionId: null,
-	      codexThreadId: null,
-	      model: agent === 'codex' ? resolveDefaultCodexModel() : null,
-	      permissionMode: mode || 'yolo',
-	      totalCost: 0,
-	      contextUsage: null,
-	      messages: [],
-	      cwd: resolvedCwd,
-	    };
-	  }
+    session = {
+      id,
+      title: derivedTitle,
+      created: new Date().toISOString(),
+      updated: new Date().toISOString(),
+      agent,
+      claudeSessionId: null,
+      codexThreadId: null,
+      agyConversationId: null,
+      agyTemplate: agyTpl ? agyTpl.name : '',
+      model: agent === 'codex' ? resolveDefaultCodexModel()
+        : agent === 'agy' ? String(agyTpl.defaultModel || '').trim()
+        : null,
+      permissionMode: mode || 'yolo',
+      totalCost: 0,
+      contextUsage: null,
+      messages: [],
+      cwd: resolvedCwd,
+    };
+  }
   normalizeSession(session);
 
   if (normalizedText.startsWith('/') && !/^\/goal(?:\s|$)/i.test(normalizedText) && resolvedAttachments.length > 0) {
@@ -4051,8 +4132,11 @@ function handleMessage(ws, msg, options = {}) {
     try {
       const jsonlPath = locateClaudeSessionJsonl(session.claudeSessionId);
       const usageTokens = jsonlPath ? estimateClaudeContextUsage(jsonlPath) : null;
-      // 窗口大小唯一尺子：按 Claude Code 自身配置解析（v1.6.1 起废除模型名 [1m] 推断）
-      const windowTokens = resolveClaudeContextWindow();
+      // 窗口大小：优先沿用本会话上次 CLI modelUsage 上报的权威窗口（自动识别 [1m]），否则按配置文件/缺省 200K 解析
+      const sessionWindow = Number(session.contextUsage?.windowTokens);
+      const windowTokens = Number.isInteger(sessionWindow) && sessionWindow > 0
+        ? sessionWindow
+        : resolveClaudeContextWindow();
       if (usageTokens !== null && shouldPreemptiveCompact(usageTokens, windowTokens, AUTOCOMPACT_PCT)) {
         preemptCompactGuard.add(session.id);
         session.updated = new Date().toISOString();
@@ -4075,7 +4159,17 @@ function handleMessage(ws, msg, options = {}) {
     } catch {}
   }
 
-  if (!hideInHistory && normalizedText !== '/compact' && getRuntimeSessionId(session)) {
+  // 先构建 spawnSpec 完成前置校验：若模板/配置失效直接报错返回，不把被拒消息写进会话历史
+  const spawnSpec = isClaudeSession(session)
+    ? buildClaudeSpawnSpec(session, { attachments: resolvedAttachments })
+    : getSessionAgent(session) === 'codex'
+      ? buildCodexSpawnSpec(session, { attachments: resolvedAttachments })
+      : buildAntigravitySpawnSpec(session, { attachments: resolvedAttachments });
+  if (spawnSpec?.error) {
+    return wsSend(ws, { type: 'error', message: spawnSpec.error });
+  }
+
+  if (!hideInHistory && !/^\/compact(?:\s|$)/i.test(normalizedText) && getRuntimeSessionId(session)) {
     pendingCompactRetries.set(session.id, { text: normalizedText, mode: session.permissionMode || 'yolo', reason: 'normal' });
   }
 
@@ -4101,7 +4195,7 @@ function handleMessage(ws, msg, options = {}) {
   }
   wsSessionMap.set(ws, currentSessionId);
 
-  if (!sessionId) {
+  if (isNewSession) {
     wsSend(ws, {
       type: 'session_info',
       sessionId: currentSessionId,
@@ -4132,32 +4226,24 @@ function handleMessage(ws, msg, options = {}) {
       ? `Create and persist a durable goal for this thread: ${codexGoalMatch[1].trim()}\n\nWork autonomously toward this goal now. Keep the goal updated with meaningful progress, and only mark it complete when the stated condition is satisfied.`
       : 'Clear the durable goal for this thread. Confirm that it has been removed.')
     : textValue;
-  const spawnSpec = isClaudeSession(session)
-    ? buildClaudeSpawnSpec(session, { attachments: resolvedAttachments })
-    : getSessionAgent(session) === 'codex'
-      ? buildCodexSpawnSpec(session, { attachments: resolvedAttachments })
-      : buildAntigravitySpawnSpec(session, { attachments: resolvedAttachments });
-  if (spawnSpec?.error) {
-    return wsSend(ws, { type: 'error', message: spawnSpec.error });
-  }
 
-  // agy v1 不支持图片附件（API 模式无图片注入通道）；file 类附件走
-  // 下方通用复制 + 文字说明路径不受影响。这里显式报错而非静默丢弃。
-  if (getSessionAgent(session) === 'agy'
-    && resolvedAttachments.some((attachment) => attachment?.kind !== 'file')) {
-    return wsSend(ws, { type: 'error', message: 'agy 暂不支持图片附件，请移除图片后重试（普通文件附件不受影响）。' });
-  }
-  saveSession(session);
-
-  // === 通用文件附件落盘（v1.6.0）===
+  // === 通用文件附件落盘（v1.6.0）+ agy 图片附件读取引导 ===
   // kind='file' 附件在发送时复制到会话工作目录（spawn cwd；保留原始文件名、重名自动加序号），
-  // 并把说明文字追加到喂给 CLI 的文本末尾——Claude 与 Codex 均靠该文字 + 工具自行读取；
+  // 并把说明文字追加到喂给 CLI 的文本末尾——三 Agent 均靠该文字 + 工具自行读取；
+  // agy 的 kind='image' 附件通过 --add-dir 授权附件目录，并引导 agy 用原生 read_file 直接视觉读取；
   // 会话历史 push 与消息广播（上方 textValue / savedAttachments）不混入说明文字。
   // 复制失败降级：说明文字改用附件库本地绝对路径（7 天 TTL 内可读），不阻断发送。
   const fileNotes = [];
   const remoteNotes = [];
+  const isAgy = getSessionAgent(session) === 'agy';
   for (const attachment of resolvedAttachments) {
-    if (attachment.kind !== 'file') continue;
+    if (attachment.kind !== 'file') {
+      if (isAgy && attachment.path) {
+        const imgName = sanitizeUploadTargetName(attachment.filename || 'image');
+        fileNotes.push(`[用户上传了图片 ${imgName}，文件路径为 ${attachment.path}，请直接使用 read_file 工具查看该图片内容并结合图片回答]`);
+      }
+      continue;
+    }
     const targetName = sanitizeUploadTargetName(attachment.filename);
     let savedPath = '';
     try {
@@ -4358,6 +4444,96 @@ function sanitizeToolInput(toolName, input) {
   return truncateObj(parsed, 500);
 }
 
+function locateCodexRollout(session, codexHomeDirOverride = null) {
+  const threadId = session?.codexThreadId;
+  if (!threadId) return null;
+  const searchDirs = [];
+  const addSessionsDir = (dir) => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
+    if (!searchDirs.includes(resolved)) searchDirs.push(resolved);
+  };
+  if (codexHomeDirOverride) addSessionsDir(path.join(codexHomeDirOverride, 'sessions'));
+  if (session.codexHomeDir) addSessionsDir(path.join(session.codexHomeDir, 'sessions'));
+  addSessionsDir(CODEX_SESSIONS_DIR);
+  addSessionsDir(path.join(CODEX_RUNTIME_HOME, 'sessions'));
+
+  let bestPath = null;
+  let bestMtime = -1;
+  const consider = (filePath) => {
+    try {
+      const st = fs.statSync(filePath);
+      if (st.isFile() && st.mtimeMs >= bestMtime) {
+        bestMtime = st.mtimeMs;
+        bestPath = filePath;
+      }
+    } catch {}
+  };
+  if (session.importedRolloutPath && fs.existsSync(session.importedRolloutPath)) {
+    consider(session.importedRolloutPath);
+  }
+  for (const dir of searchDirs) {
+    for (const filePath of walkJsonlFiles(dir)) {
+      if (filePath.includes(threadId)) consider(filePath);
+    }
+  }
+  return bestPath;
+}
+
+/**
+ * 打开/加载历史会话时，用原生 transcript / rollout 的真实单次请求水位校准 session.contextUsage。
+ * 修复早期版本把整轮累计消费落盘导致 200%+ / 1366% 脏数据的问题。
+ */
+function refreshSessionContextUsageFromDisk(session) {
+  if (!session || typeof session !== 'object') return false;
+  const agent = getSessionAgent(session);
+  if (agent === 'claude' && session.claudeSessionId) {
+    const jsonlPath = locateClaudeSessionJsonl(session.claudeSessionId);
+    if (!jsonlPath) return false;
+    const realTokens = estimateClaudeContextUsage(jsonlPath);
+    if (realTokens === null || realTokens <= 0) {
+      if (session.contextUsage && Number(session.contextUsage.contextTokens) === 0) {
+        session.contextUsage = null;
+        return true;
+      }
+      return false;
+    }
+    const existingWindow = Number(session.contextUsage?.windowTokens);
+    const windowTokens = Number.isInteger(existingWindow) && existingWindow > 0
+      ? existingWindow
+      : resolveClaudeContextWindow();
+    if (
+      !session.contextUsage
+      || session.contextUsage.contextTokens !== realTokens
+      || session.contextUsage.windowTokens !== windowTokens
+    ) {
+      session.contextUsage = { contextTokens: realTokens, windowTokens };
+      return true;
+    }
+    return false;
+  }
+  if (agent === 'codex' && session.codexThreadId) {
+    const rolloutPath = locateCodexRollout(session);
+    if (!rolloutPath) return false;
+    const snap = estimateCodexContextUsage(rolloutPath);
+    if (!snap || !(snap.contextTokens > 0)) return false;
+    const sessionCfgWin = session.codexHomeDir
+      ? readCodexModelContextWindow(path.join(session.codexHomeDir, 'config.toml'))
+      : null;
+    const windowTokens = snap.windowTokens || sessionCfgWin || resolveCodexContextWindow();
+    if (
+      !session.contextUsage
+      || session.contextUsage.contextTokens !== snap.contextTokens
+      || session.contextUsage.windowTokens !== windowTokens
+    ) {
+      session.contextUsage = { contextTokens: snap.contextTokens, windowTokens };
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 const {
   buildClaudeSpawnSpec,
   buildCodexSpawnSpec,
@@ -4385,6 +4561,8 @@ const {
   saveSession,
   setRuntimeSessionId,
   getRuntimeSessionId,
+  locateClaudeSessionJsonl,
+  locateCodexRollout,
 });
 
 // === Check Update ===

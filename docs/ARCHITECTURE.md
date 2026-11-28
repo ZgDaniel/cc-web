@@ -37,17 +37,17 @@ Browser (public/)
 
 | 文件 | 行数（近似，随重构漂移） | 职责 |
 |---|---|---|
-| `server.js` | ~4939 | 主应用：`.env` 加载、鉴权/token、IP 封禁、CSP 响应头、静态服务、附件 API、WebSocket 协议、会话持久化（原子写）、进程组 kill、进程恢复、通知、原生历史导入、远程任务引导、斜杠命令、agy 专属配置（`loadAgyConfig` 首次自动初始化 / `handleSaveAgyConfig` 掩码往返合并） |
-| `lib/agent-runtime.js` | ~832 | Claude/Codex/Antigravity 适配器：构建 spawn 命令、映射权限模式、resume 语义、附件注入、流式事件归一化、agy 模板两级解析（`resolveAgyTemplate`） |
+| `server.js` | ~5117 | 主应用：`.env` 加载、鉴权/token、IP 封禁、CSP 响应头、静态服务、附件 API、WebSocket 协议、会话持久化（原子写）、进程组 kill、进程恢复、通知（含 agy Gemini AI 摘要）、原生历史导入、远程任务引导、斜杠命令、agy 专属配置（`loadAgyConfig` 首次自动初始化 / `handleSaveAgyConfig` 改名掩码往返合并）、静态会话水位校准（`refreshSessionContextUsageFromDisk`） |
+| `lib/agent-runtime.js` | ~997 | Claude/Codex/Antigravity 适配器：构建 spawn 命令、映射权限模式、resume 语义、附件注入（含 agy `--add-dir` 图片读取）、流式事件归一化、三端真实单步水位与压缩水位刷新、agy 模板两级解析（`resolveAgyTemplate`） |
 | `lib/auth.js` | ~241 | 鉴权存储工厂：scrypt 密码哈希、token sha256 指纹、原子撤销（先空 tokens.json → 再写 hash → 签新 token） |
 | `lib/client-ip.js` | ~113 | 客户端 IP 解析：默认不信任 XFF，配置可信代理后用"从右往左跳过可信代理"标准算法 |
-| `lib/codex-rollouts.js` | ~231 | 解析 Codex rollout JSONL 历史，转换为 cc-web session/message 结构（含 tool_call 和 token 用量） |
-| `lib/context-usage.js` | ~204 | 上下文水位估算：Claude JSONL 尾扫求和；窗口解析唯一尺子（Claude 读 settings.json env、Codex 读 config.toml、agy 常量 1M，缺省 200K/272K） |
-| `public/app.js` | ~5909 | 整个前端：登录态、侧栏/会话态、消息渲染（marked + DOMPurify + decorateCodeBlocks）、斜杠命令 UX、附件上传、设置面板（含 agy 独立配置区块）、主题切换、WebSocket 重连/resume |
-| `scripts/regression.js` | ~1872 | 端到端隔离测试：断言模块覆盖会话结构、WS 消息、进程 spawn、导入/删除、附件、改密失效、token 迁移、XSS、重连、健壮性、IP 解析、IP 封禁、上下文水位、Codex /goal 与 /loop、agy 全链路（独立配置通道 + 掩码往返 + 无模板拒绝 + spawn 参数 + `-r` resume + exit-0-stderr 兜底） |
-| `scripts/mock-claude.js` | ~146 | mock Claude CLI 二进制（测试用） |
-| `scripts/mock-codex.js` | ~111 | mock Codex CLI 二进制（测试用） |
-| `scripts/mock-agy.js` | ~128 | mock Antigravity CLI 二进制（测试用：env 校验 / 工具轮 / 水位口径 / 出错陷阱） |
+| `lib/codex-rollouts.js` | ~231 | 解析 Codex rollout JSONL 历史，转换为 cc-web session/message 结构（含 tool_call） |
+| `lib/context-usage.js` | ~316 | 上下文水位估算与窗口解析：Claude JSONL 尾扫（跳过 sidechain/错误/全 0，识别 compact_boundary）+ `result.modelUsage` 权威窗口；Codex rollout 尾扫 `last_token_usage` + `model_context_window`；agy 单步快照与 1M 窗口（配置按 mtime 缓存） |
+| `public/app.js` | ~5935 | 整个前端：登录态、侧栏/会话态、消息渲染（marked + DOMPurify + decorateCodeBlocks）、斜杠命令 UX、附件上传、设置面板（含 agy 独立配置区块与通知 agy 摘要源）、主题切换、WebSocket 重连/resume |
+| `scripts/regression.js` | ~2093 | 端到端隔离测试：断言模块覆盖会话结构、WS 消息、进程 spawn、导入/删除、附件、改密失效、token 迁移、XSS、重连、健壮性、IP 解析、IP 封禁、三端真实上下文水位与历史校准、Codex /goal 与 /loop、agy 全链路（独立配置 + 改名掩码往返 + 图片 `--add-dir` + 原生 `/compact` 与自动压缩重试 + 防归零 + 单 DONE 工具 + exit-0-stderr 兜底 + `/init`） |
+| `scripts/mock-claude.js` | ~210 | mock Claude CLI 二进制（测试用：多步工具 + 子代理 sidechain + `modelUsage` 1M + `/compact` boundary） |
+| `scripts/mock-codex.js` | ~154 | mock Codex CLI 二进制（测试用：多步工具 + rollout `last_token_usage` + `/compact` + `/init`） |
+| `scripts/mock-agy.js` | ~274 | mock Antigravity CLI 二进制（测试用：env 校验 / 工具轮 / 水位防归零 / `/compact` checkpoint / 图片 / 出错陷阱） |
 
 ## 安全防御层
 
@@ -122,9 +122,9 @@ agy 的 `--mode` 只有 plan / accept-edits 两档语义，cc-web `default` 映�
 
 | Agent | 机制 |
 |---|---|
-| Claude | 有附件时切换 `--input-format stream-json`，附件元数据通过 stdin 注入 |
-| Codex | 逐个追加 `--image <path>` 命令行参数 |
-| Antigravity(agy) | v1 不支持附件，发送时拦截并提示 |
+| Claude | 图片附件切换 `--input-format stream-json`，通过 stdin base64 注入；普通文件落盘 cwd + prompt 提示 |
+| Codex | 图片附件逐个追加 `--image <path>` 命令行参数；普通文件落盘 cwd + prompt 提示 |
+| Antigravity(agy) | 图片附件通过 `--add-dir <attachmentsDir>` 授权读取，并在 prompt 引导 `read_file` 原生视觉查看；普通文件落盘 cwd + prompt 提示 |
 
 ### 模型 spec 拆分
 
@@ -144,7 +144,7 @@ Claude 直接 `--model <name>`，不拆分。
 ### Antigravity(agy)：Gemini 原生协议与独立配置
 
 - **API 模式 = Gemini 原生协议**：激活模板的 apiKey/apiBase 以 `GEMINI_API_KEY` / `GOOGLE_GEMINI_BASE_URL` 环境变量注入子进程；`modelProvider` 用 `--settings '{"modelProvider":"gemini"}'` 内联声明，不落盘、不依赖全局 `~/.gemini/antigravity-cli/settings.json`
-- **独立配置 `config/agy.json`**：结构 `{ activeTemplate, templates: [{name, apiKey, apiBase, defaultModel}] }`，0600 权限原子写，与 Claude 模板（model.json）、Codex profile 完全独立。首次访问自动从 Claude 模板列表复制名为「Carbon」的模板初始化（找不到则为空配置，界面引导填写）
+- **独立配置 `config/agy.json`**：结构 `{ activeTemplate, templates: [{name, apiKey, apiBase, defaultModel}] }`，0600 权限原子写，与 Claude 模板（model.json）、Codex profile 完全独立。首次访问自动从 Claude 模板列表复制首个 gemini 系列模板初始化（找不到则为空配置，界面引导填写）
 - **模板两级解析**（`resolveAgyTemplate`）：①会话建会话时绑定的 `session.agyTemplate`（改配置不影响旧会话；模板被删或字段不齐则失效）②`agy.json` 激活模板；均无 → 拒绝创建会话并提示。usable 判定 = defaultModel 匹配 `/^gemini/i` 且 apiKey、apiBase 齐全
 - **掩码往返**：API Key 界面全程掩码显示（前4+****+后4），保存时含 `****` 的值保留磁盘原值（`handleSaveAgyConfig`）
 - **上下文水位**：Gemini 口径（input 与 cache_read 并列相加），窗口常量 1M（`lib/context-usage.js`）

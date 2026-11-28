@@ -1222,6 +1222,11 @@ html[data-theme='coolvibe'] .usage-display.danger {
   background: transparent;
   border: none;
 }
+/* Antigravity avatar: distinct accent badge */
+.msg.assistant.agent-agy .msg-avatar {
+  background: var(--accent);
+  color: #fff;
+}
 
 .msg-bubble {
   padding: 12px 16px;

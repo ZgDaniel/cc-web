@@ -1953,18 +1953,20 @@
         break;
 
       case 'usage':
-        // v1.6.1 水位快照：contextTokens/windowTokens（不累计）。
+        // v1.6.1 水位快照：contextTokens/windowTokens（不累计）；支持显式 contextUsage: null 清空（如 agy /compact 后）。
         // 多会话并发时服务端按 sessionId 定向；非当前查看会话的快照一律丢弃，
         // 防止把别的会话的水位刷到当前会话显示并污染其缓存快照。
-        if (msg.sessionId && msg.sessionId === currentSessionId
-          && (msg.contextUsage
-            || (Number.isFinite(Number(msg.contextTokens)) && Number.isFinite(Number(msg.windowTokens))))) {
-          const contextUsage = msg.contextUsage || {
-            contextTokens: msg.contextTokens,
-            windowTokens: msg.windowTokens,
-          };
-          setStatsDisplay({ contextUsage });
-          if (currentSessionId) {
+        if (msg.sessionId && msg.sessionId === currentSessionId) {
+          if (msg.contextUsage === null) {
+            setStatsDisplay({ contextUsage: null });
+            updateCachedSession(currentSessionId, (snapshot) => { snapshot.contextUsage = null; });
+          } else if (msg.contextUsage
+            || (Number.isFinite(Number(msg.contextTokens)) && Number.isFinite(Number(msg.windowTokens)))) {
+            const contextUsage = msg.contextUsage || {
+              contextTokens: msg.contextTokens,
+              windowTokens: msg.windowTokens,
+            };
+            setStatsDisplay({ contextUsage });
             updateCachedSession(currentSessionId, (snapshot) => { snapshot.contextUsage = deepClone(contextUsage); });
           }
         }
@@ -2056,6 +2058,7 @@
       case 'error':
         appendError(msg.message);
         clearSessionLoading();
+        if (typeof _onAgySaveError === 'function') _onAgySaveError(msg.message);
         if (!isGenerating && currentSessionId) {
           setCurrentSessionRunningState(!!getSessionMeta(currentSessionId)?.isRunning);
         }
@@ -3638,7 +3641,7 @@
 	    if (currentAgent === 'agy') {
 	      // agy 模型跟随激活的 API 模板 defaultModel，无固定候选列表（gemini 系列均可）
 	      const label = currentModel || '跟随激活模板的 defaultModel';
-	      appendSystemMessage(`当前 agy 模型: ${label}\n切换请输入 /model <gemini 模型名>（如 /model gemini-4-neon）`);
+	      appendSystemMessage(`当前 agy 模型: ${label}\n切换请输入 /model <gemini 模型名>（如 /model gemini-2.5-pro）`);
 	      return;
 	    }
 	    showOptionPicker('选择模型', MODEL_OPTIONS, currentModel, (value) => {
@@ -4003,6 +4006,7 @@
   let _onModelConfig = null;
   let _onCodexConfig = null;
   let _onAgyConfig = null;
+  let _onAgySaveError = null;
   let _onFetchModelsResult = null;
   let _onCodexSessions = null;
   let _onClaudeLocalConfig = null;
@@ -4145,6 +4149,7 @@
           <select class="settings-select" id="notify-summary-source">
             <option value="claude" ${src === 'claude' ? 'selected' : ''}>Claude 活跃模板</option>
             <option value="codex" ${src === 'codex' ? 'selected' : ''}>Codex 活跃 Profile</option>
+            <option value="agy" ${src === 'agy' ? 'selected' : ''}>Antigravity 活跃模板</option>
             <option value="custom" ${src === 'custom' ? 'selected' : ''}>独立配置</option>
           </select>
         </div>
@@ -4984,6 +4989,7 @@
 
     let agyEditingTemplates = [];
     let agyActiveTemplate = '';
+    let agySavePending = false;
 
     function showAgyStatus(msg, type) {
       agyStatus.textContent = msg;
@@ -5007,11 +5013,15 @@
             </div>
           </div>
           <div class="settings-inline-note">
-            Antigravity 通过 Gemini 原生协议模板连接（例如 Carbon）。请新建一个模板，默认模型须为 gemini 系列（如 gemini-4-neon）。
+            Antigravity 通过 Gemini 原生协议模板连接。请新建一个模板，默认模型须为 gemini 系列（如 gemini-2.5-pro）。
           </div>
         `;
         panel.querySelector('#agy-tpl-select').addEventListener('change', (e) => {
-          if (e.target.value === '__new__') openAgyTplModal();
+          if (e.target.value === '__new__') {
+            // 先重置回空选项，防止用户取消弹窗后 select 卡在 __new__ 无法再次触发 change
+            e.target.value = '';
+            openAgyTplModal();
+          }
         });
         return;
       }
@@ -5040,6 +5050,8 @@
 
       panel.querySelector('#agy-tpl-select').addEventListener('change', (e) => {
         if (e.target.value === '__new__') {
+          // 取消弹窗时回到当前激活模板，避免 select 卡在 __new__
+          e.target.value = agyActiveTemplate;
           openAgyTplModal();
         } else {
           agyActiveTemplate = e.target.value;
@@ -5078,7 +5090,7 @@
         </div>
         <div class="settings-field">
           <label>模板名称</label>
-          <input type="text" id="agy-tpl-name" placeholder="例如 Carbon" value="${escapeHtml(draft.name)}">
+          <input type="text" id="agy-tpl-name" placeholder="例如 Gemini-Proxy" value="${escapeHtml(draft.name)}">
         </div>
         <div class="settings-field">
           <label>API Key</label>
@@ -5090,10 +5102,10 @@
         </div>
         <div class="settings-field">
           <label>默认模型（gemini 系列）</label>
-          <input type="text" id="agy-tpl-model" placeholder="gemini-4-neon" value="${escapeHtml(draft.defaultModel)}">
+          <input type="text" id="agy-tpl-model" placeholder="gemini-2.5-pro" value="${escapeHtml(draft.defaultModel)}">
         </div>
         <div class="settings-inline-note">
-          agy 只支持 gemini 系列模型（如 gemini-4-neon）。此处配置独立于 Claude / Codex，互不影响。
+          agy 只支持 gemini 系列模型（如 gemini-2.5-pro）。此处配置独立于 Claude / Codex，互不影响。
         </div>
         <div class="settings-actions">
           <button class="btn-save" id="agy-tpl-ok">确定</button>
@@ -5113,10 +5125,12 @@
         if (!apiKey) { alert('请填写 API Key'); return; }
         if (!apiBase) { alert('请填写 API Base URL'); return; }
         if (!defaultModel) { alert('请填写默认模型'); return; }
-        if (!/^gemini/i.test(defaultModel)) { alert('agy 只支持 gemini 系列模型（如 gemini-4-neon）'); return; }
+        if (!/^gemini/i.test(defaultModel)) { alert('agy 只支持 gemini 系列模型（如 gemini-2.5-pro）'); return; }
         const existing = agyEditingTemplates.find((tpl) => tpl.name === name);
         if (existing && existing !== current) { alert('模板名称已存在'); return; }
         if (current) {
+          // 首次改名时记录 originalName，供服务端按原名找回磁盘上的未脱敏 API Key
+          if (!current.originalName && current.name !== name) current.originalName = current.name;
           current.name = name;
           current.apiKey = apiKey;
           current.apiBase = apiBase;
@@ -5140,6 +5154,16 @@
       }));
       agyActiveTemplate = cfg.activeTemplate || (agyEditingTemplates[0]?.name || '');
       renderAgyConfigArea();
+      if (agySavePending) {
+        agySavePending = false;
+        showAgyStatus('已保存', 'success');
+      }
+    };
+
+    _onAgySaveError = (errMsg) => {
+      if (!agySavePending) return;
+      agySavePending = false;
+      showAgyStatus(errMsg || '保存失败', 'error');
     };
 
     agySaveBtn.addEventListener('click', () => {
@@ -5147,8 +5171,9 @@
         activeTemplate: agyActiveTemplate,
         templates: agyEditingTemplates,
       };
+      agySavePending = true;
+      showAgyStatus('保存中…', '');
       send({ type: 'save_agy_config', config });
-      showAgyStatus('已保存', 'success');
     });
 
     _onCodexLocalConfig = (msg) => {
@@ -5236,6 +5261,7 @@
     _onModelConfig = null;
     _onCodexConfig = null;
     _onAgyConfig = null;
+    _onAgySaveError = null;
     _onFetchModelsResult = null;
     _onClaudeLocalConfig = null;
     _onCodexLocalConfig = null;

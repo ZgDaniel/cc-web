@@ -118,6 +118,70 @@ function readStdin() {
     return;
   }
 
+  if (effectiveInput === 'trigger claude multi-turn usage') {
+    // 模拟多步工具调用：两次主线 API 调用（第 1 步 15000，第 2 步 20000）+ 1 次子代理（parent_tool_use_id，50000 不得污染主线）
+    // result.usage 是整轮累计 35000，modelUsage 报告 1M 窗口；cc-web 必须取单次真实水位 20000/1000000 而非累计 35000/200000
+    process.stdout.write(`${JSON.stringify({
+      type: 'assistant',
+      session_id: sessionId,
+      message: {
+        id: 'msg_multi_1',
+        model: 'claude-opus-4-6[1m]',
+        content: [{ type: 'tool_use', id: 'toolu_multi_1', name: 'Bash', input: { command: 'echo 1' } }],
+        usage: { input_tokens: 2000, cache_creation_input_tokens: 8000, cache_read_input_tokens: 5000, output_tokens: 40 },
+      },
+    })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      type: 'assistant',
+      session_id: sessionId,
+      parent_tool_use_id: 'toolu_multi_1',
+      isSidechain: true,
+      message: {
+        id: 'msg_subagent_1',
+        model: 'claude-haiku-4-5-20251001',
+        content: [{ type: 'text', text: '' }],
+        usage: { input_tokens: 50000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 10 },
+      },
+    })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      type: 'assistant',
+      session_id: sessionId,
+      message: {
+        id: 'msg_multi_2',
+        model: 'claude-opus-4-6[1m]',
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_multi_1', content: '1' },
+          { type: 'text', text: 'Multi-turn usage done.' },
+        ],
+        usage: { input_tokens: 3000, cache_creation_input_tokens: 1000, cache_read_input_tokens: 16000, output_tokens: 10 },
+      },
+    })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      type: 'result',
+      session_id: sessionId,
+      num_turns: 2,
+      total_cost_usd: 0.05,
+      usage: { input_tokens: 5000, cache_creation_input_tokens: 9000, cache_read_input_tokens: 21000, output_tokens: 50 },
+      modelUsage: {
+        'claude-opus-4-6[1m]': {
+          inputTokens: 5000,
+          cacheCreationInputTokens: 9000,
+          cacheReadInputTokens: 21000,
+          outputTokens: 50,
+          contextWindow: 1000000,
+        },
+        'claude-haiku-4-5-20251001': {
+          inputTokens: 500,
+          cacheCreationInputTokens: 0,
+          cacheReadInputTokens: 0,
+          outputTokens: 10,
+          contextWindow: 200000,
+        },
+      },
+    })}\n`);
+    return;
+  }
+
   if (effectiveInput === 'trigger claude context limit' && state.compacted) {
     try { fs.unlinkSync(statePath); } catch {}
   }

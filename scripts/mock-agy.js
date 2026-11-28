@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // mock-agy.js — 模拟 Antigravity CLI (agy) 的 NDJSON 事件流（--output-format stream-json）。
-// 事件形态对齐真实 agy 1.5.18 实测样本（scripts/../docs 与 /tmp/agy-probe/tool-events.ndjson）：
+// 事件形态对齐真实 agy 1.5.18+ stream-json NDJSON 输出：
 //   {"event":"init","conversation_id":...,"init":{...}}          顶层 conversation_id
 //   {"event":"step_update","step_update":{conversation_id,step_index,state,step_type,...}}
 //     - user_input DONE：忽略（cc-web 自己记录用户消息）
@@ -16,12 +16,20 @@
 //     "trigger agy api error"  → stdout 无任何事件 + stderr AGY_ERROR 文本 + exit 0
 //       （复现真实陷阱：agy API 报错时 exit code 仍为 0，错误只落 stderr，
 //        测 server.js handleProcessComplete 的 agy 兜底判错分支）
+//     "/compact"（含 /compact <msg>）→ 模拟真实 agy 1.5.19 /compact：
+//       init 带 expanded_commands + step_type:"checkpoint" DONE + result status:SUCCESS response:""
+//       + stderr 打印 warning: run ended with no output and no recorded error + exit 0
+//     "trigger agy context limit" → 首次触发 context window exceeded 失败，compact 后重放成功
+//     "trigger agy zero usage" → 发射一条 usage 全 0 的 agent_response DONE，验证不覆写已有水位
+//     "trigger agy done only tool" → 发射无前置 ACTIVE 的单 DONE 工具 + tool_info.error + result.response 兜底
+//     "trigger agy tools only" → 只发工具调用不发 text_delta，验证工具记录落盘不丢失
 //
 // 确定性水位：agent_response DONE usage 固定 input 500 + cache_read 300 = 800
 // （Gemini 并列相加口径，区别于 codex 的 input 包含口径 12）；result.usage 为累计 800。
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 function readStdin() {
@@ -42,6 +50,7 @@ function readStdin() {
   const modelIdx = args.indexOf('--model');
   const model = modelIdx >= 0 ? args[modelIdx + 1] : 'unknown';
   const input = (await readStdin()).trim();
+  const compactMarkerPath = path.join(os.tmpdir(), `mock-agy-compact-${conversationId.replace(/[^a-zA-Z0-9_-]/g, '')}.flag`);
 
   // cc-web spawn 时注入 API 模式环境变量（GEMINI_API_KEY/GOOGLE_GEMINI_BASE_URL）；
   // 回归环境下必然存在，缺失说明 spawn env 组装回归（exit 1 让测试直接失败）
@@ -67,18 +76,155 @@ function readStdin() {
     step_update: { conversation_id: conversationId, step_index: stepIndex, ...patch },
   });
 
+  if (/^\/compact(?:\s|$)/i.test(input)) {
+    fs.writeFileSync(compactMarkerPath, '1');
+    emit({
+      event: 'init',
+      conversation_id: conversationId,
+      init: {
+        model,
+        cwd: process.cwd(),
+        tools: ['run_command', 'read_file', 'write_to_file'],
+        permission_mode: args.includes('--dangerously-skip-permissions') ? 'always-proceed' : 'request-review',
+        expanded_commands: [{ name: 'compact', type: 'system' }],
+      },
+    });
+    step(2, { state: 'DONE', step_type: 'user_input' });
+    step(3, { state: 'DONE', step_type: 'system_message', duration_seconds: 0.001 });
+    step(4, {
+      state: 'DONE',
+      step_type: 'checkpoint',
+      duration_seconds: 0.2,
+      usage: { input_tokens: 400, output_tokens: 50, thinking_tokens: 10, cache_read_tokens: 0, total_tokens: 450 },
+    });
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: conversationId,
+        status: 'SUCCESS',
+        response: '',
+        duration_seconds: 0.3,
+        num_turns: 2,
+        usage: { input_tokens: 1200, output_tokens: 75, thinking_tokens: 18, cache_read_tokens: 300, total_tokens: 1275 },
+      },
+    });
+    // 复现真实 agy 1.5.19 /compact：正常 SUCCESS + 空 response，但 stderr 仍有 warning
+    // 用异步退出确保 stdout 全部 flush 到输出文件后再退出，避免短进程竞态丢最后一行
+    process.stderr.write('warning: run ended with no output and no recorded error\n');
+    process.exitCode = 0;
+    return;
+  }
+
+  if (input === 'trigger agy context limit' && !fs.existsSync(compactMarkerPath)) {
+    emit({
+      event: 'init',
+      conversation_id: conversationId,
+      init: { model, cwd: process.cwd(), tools: ['run_command'], permission_mode: 'always-proceed' },
+    });
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: conversationId,
+        status: 'ERROR',
+        response: '',
+        error: 'Request exceeded context window limit',
+        duration_seconds: 0.1,
+        num_turns: 1,
+        usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+      },
+    });
+    process.stderr.write('error: Request exceeded context window limit\n');
+    process.exit(1);
+  }
+
   emit({
     event: 'init',
     conversation_id: conversationId,
     init: {
       model,
       cwd: process.cwd(),
-      tools: ['run_command', 'view_file', 'write_to_file'],
-      permission_mode: args.includes('--dangerously-skip-permissions') ? 'always-proceed' : 'default',
+      tools: ['run_command', 'read_file', 'write_to_file'],
+      permission_mode: args.includes('--dangerously-skip-permissions') ? 'always-proceed' : 'request-review',
     },
   });
 
   step(0, { state: 'DONE', step_type: 'user_input' });
+
+  if (input === 'trigger agy zero usage') {
+    step(1, {
+      state: 'DONE',
+      step_type: 'agent_response',
+      text_delta: 'Zero usage turn',
+      duration_seconds: 0.1,
+      usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+    });
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: conversationId,
+        status: 'SUCCESS',
+        response: 'Zero usage turn\n',
+        duration_seconds: 0.1,
+        num_turns: 1,
+        usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+      },
+    });
+    process.exit(0);
+  }
+
+  if (input === 'trigger agy done only tool') {
+    step(1, {
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'read_file',
+      duration_seconds: 0.05,
+      tool_info: {
+        name: 'read_file',
+        parameters: { Path: '/tmp/missing.txt' },
+        error: { type: 'NOT_FOUND', message: 'file does not exist' },
+      },
+    });
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: conversationId,
+        status: 'SUCCESS',
+        response: 'Fallback from result.response',
+        duration_seconds: 0.1,
+        num_turns: 1,
+        usage: { input_tokens: 500, output_tokens: 10, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 510 },
+      },
+    });
+    process.exit(0);
+  }
+
+  if (input === 'trigger agy tools only') {
+    step(1, {
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      tool_info: { name: 'run_command', parameters: { CommandLine: 'echo tool-only' } },
+    });
+    step(1, {
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      duration_seconds: 0.05,
+      tool_info: { name: 'run_command', parameters: { CommandLine: 'echo tool-only' }, output: 'tool-only\n' },
+    });
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: conversationId,
+        status: 'SUCCESS',
+        response: '',
+        duration_seconds: 0.1,
+        num_turns: 1,
+        usage: { input_tokens: 500, output_tokens: 5, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 505 },
+      },
+    });
+    process.exit(0);
+  }
 
   let stepIndex = 1;
   if (/pwd/i.test(input)) {
@@ -97,7 +243,9 @@ function readStdin() {
   }
 
   const isResume = args.includes('-r');
-  const responseText = `Antigravity mock (resume=${isResume}): ${input}`;
+  const addDirIdx = args.indexOf('--add-dir');
+  const addDirNote = addDirIdx >= 0 && args[addDirIdx + 1] ? ` addDir=${args[addDirIdx + 1]}` : '';
+  const responseText = `Antigravity mock (resume=${isResume}${addDirNote}): ${input}`;
   // 流式输出：按空格切词逐段 text_delta（含 ACTIVE 流式 + DONE 前最后一段两种路径）
   const words = responseText.split(' ');
   const doneUsage = { input_tokens: 500, output_tokens: 20, thinking_tokens: 8, cache_read_tokens: 300, total_tokens: 820 };

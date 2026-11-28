@@ -24,7 +24,7 @@
 | `change_password` | 改密 |
 | `get_model_config` / `save_model_config` | Claude 模型模板 |
 | `get_codex_config` / `save_codex_config` | Codex profile |
-| `get_agy_config` / `save_agy_config` | Antigravity(agy) 专属 API 配置（`config/agy.json`，与 claude/codex 独立；首次读取自动从 Claude 模板列表复制「Carbon」初始化；保存走掩码往返合并——apiKey 含 `****` 时保留磁盘原值） |
+| `get_agy_config` / `save_agy_config` | Antigravity(agy) 专属 API 配置（`config/agy.json`，与 claude/codex 独立；首次读取自动从 Claude 模板列表复制首个 gemini 模板初始化；保存走掩码往返合并——apiKey 含 `****` 时保留磁盘原值） |
 | `fetch_models` | 拉取可用模型列表 |
 | `check_update` | 检查版本更新 |
 | `read_claude_local_config` / `read_codex_local_config` | 读本地 CLI 配置 |
@@ -158,7 +158,7 @@ compact 相关提示（`kind: 'compact'`，走已有 system_message 默认渲染
 - Header：`Authorization: Bearer <token>` + `Content-Type` + `X-Filename: <原始文件名>`
 - Body：**原始字节流**（直接 `req.on('data')` 流式收集，10MB 上限）
 - **kind 双路判定**（v1.6.0）：
-  - `Content-Type` 命中图片 MIME 白名单（`image/png|jpeg|webp|gif`）→ `kind: 'image'`，沿用图片管线（stream-json base64 block / Codex `--image`）
+  - `Content-Type` 命中图片 MIME 白名单（`image/png|jpeg|webp|gif`）→ `kind: 'image'`，沿用图片管线（Claude stream-json base64 block / Codex `--image` / agy `--add-dir` + 引导 `read_file` 视觉查看）
   - 否则 `X-Filename` 扩展名命中文件扩展名白名单 → `kind: 'file'`。白名单：文档（pdf/doc/docx/xls/xlsx/ppt/pptx/txt/md/csv/tsv/json/log/xml/yaml/yml/ini/conf/toml/html/htm）+ 代码（js/mjs/ts/jsx/tsx/py/go/rs/java/c/h/cpp/hpp/cc/cs/php/rb/kt/swift/sql/css/vue/svelte）+ 压缩包（zip/tar/gz/tgz/bz2/xz/7z/rar）；exe/bat/sh/svg 等可执行与风险类一律不在名单内
   - 两者皆非 → `415` 拒绝
 - `kind='file'` 的发送链路：附件复制到会话 cwd（basename sanitize + 重名 `-1/-2` 序号），prompt 末尾追加每文件一行「已保存至 <绝对路径>」说明（SSH remote 会话额外提示可 scp 到 remoteCwd；复制失败降级为附件库本地路径，7 天 TTL）
@@ -186,9 +186,9 @@ compact 相关提示（`kind: 'compact'`，走已有 system_message 默认渲染
 |---|---|
 | `/clear` | 清空当前会话消息 |
 | `/mode` | 切换 permissionMode |
-| `/model` | 查看/切换 Claude 模型 |
-| `/cost` | 显示当前上下文水位 `X / 窗口 Y（Z%）`（v1.6.1 起为水位快照，不累计；数据不可用时如实提示"暂无水位数据（任务完成后才有）"） |
-| `/compact` | 执行原生上下文压缩 |
+| `/model` | 查看/切换当前 Agent 模型（Claude / Codex / agy 各自校验；agy 仅接受 gemini 系列） |
+| `/cost` | 显示当前上下文水位 `X / 窗口 Y（Z%）`（单次请求水位快照，不累计；数据不可用时如实提示"暂无水位数据（任务完成后才有）"） |
+| `/compact` | 执行原生上下文压缩（Claude / Codex / agy 三端均支持，含可选摘要指示 `/compact [message]`） |
 | `/init` | 分析项目并生成/更新 Agent 指南文件 |
 | `/loop <间隔> <提示>` | 定期执行提示；支持 `s`、`m`、`h`（1 秒–24 小时） |
 | `/github` | 注入 GitHub repos 上下文（来自 dev.json） |

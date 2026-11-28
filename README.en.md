@@ -17,7 +17,7 @@ A lightweight browser interface for Claude Code, Codex, and Antigravity (agy), d
 
 - **Lightweight runtime**: low backend overhead, browser-based control panel.
 - **Multi-agent sessions**: create Claude, Codex, or Antigravity (agy) sessions on the same backend core.
-- **Antigravity (agy) support**: Gemini-native protocol with fully independent API config (`config/agy.json`, editable in the settings panel, auto-initialized from the Carbon template on first use).
+- **Antigravity (agy) support**: Gemini-native protocol with fully independent API config (`config/agy.json`, editable in the settings panel, auto-initialized from the first Gemini template on first use).
 - **Agent-isolated views**: switching agents only shows that agent's sessions, recent state, settings, and import entry points.
 - **Agent-specific settings**: Claude keeps template-based model config; Codex has its own path, default model, mode, and search settings.
 - **Multi-session management**: create, switch, rename, and delete sessions; deleting a session also removes the local Claude history record.
@@ -115,7 +115,10 @@ cc-web/
 ├── server.js              # Node.js backend (HTTP + WebSocket + process management + notifications)
 ├── lib/
 │   ├── agent-runtime.js    # Claude / Codex / Antigravity runtime adapter
-│   └── codex-rollouts.js   # Codex rollout history parser
+│   ├── auth.js             # scrypt password hashing & token digest persistence
+│   ├── client-ip.js        # Client IP resolution (anti-XFF spoofing)
+│   ├── codex-rollouts.js   # Codex rollout history parser
+│   └── context-usage.js    # Context window watermark estimation & window resolver
 ├── public/
 │   ├── index.html          # UI structure
 │   ├── app.js              # Frontend logic (WebSocket, UI interactions)
@@ -128,7 +131,6 @@ cc-web/
 │   └── auth.json           # Auth config (generated at runtime)
 ├── sessions/               # Chat history JSON files (generated at runtime)
 ├── logs/                   # Process lifecycle logs (generated at runtime)
-├── lib/                    # Agent runtime + Codex rollout parsing helpers
 ├── scripts/                # Regression tooling + mock CLIs
 ├── .env.example            # Environment variable template
 ├── start.bat               # Windows startup script

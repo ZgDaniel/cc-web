@@ -13,6 +13,7 @@
 | `notify.json` | 推送通道配置 + AI 摘要设置 |
 | `model.json` | Claude 模型模板 + 当前活动模板 |
 | `codex.json` | Codex profiles（API key、模型、自定义 CODEX_HOME） |
+| `agy.json` | Antigravity(agy) 独立 API 配置（`activeTemplate` + Gemini 协议模板列表，0600 原子写） |
 | `dev.json` | GitHub token/repos + SSH hosts + Cloudflare API token/zones（供 `/github`、`/ssh`、`/cf` 使用） |
 
 `dev.json` schema（cloudflare 块，token 下发前端时经 `maskSecret` 掩码，保存时 `****` 值保留旧 token；zones 整体替换、`name` 必填、`id` 自动生成 `z_` + 8 位 hex）：
@@ -34,12 +35,13 @@
 | `PORT` | `8002` | 监听端口 |
 | `CLAUDE_PATH` | `claude` | Claude CLI 路径 |
 | `CODEX_PATH` | `codex` | Codex CLI 路径 |
+| `AGY_PATH` | `~/.local/bin/agy` | Antigravity CLI 路径 |
 | `CC_WEB_CONFIG_DIR` | `./config` | 配置目录覆盖（隔离测试用） |
 | `CC_WEB_SESSIONS_DIR` | `./sessions` | 会话目录覆盖 |
 | `CC_WEB_PUBLIC_DIR` | `./public` | 静态目录覆盖 |
 | `CC_WEB_LOGS_DIR` | `./logs` | 日志目录覆盖 |
 | `CC_WEB_WS_PING_INTERVAL_MS` | `25000` | WebSocket 心跳间隔（毫秒）。每轮 ping 全部客户端，连续两轮无 pong terminate 死连接 |
-| `CC_WEB_AUTOCOMPACT_PCT` | `80` | Claude 预防性水位压缩阈值（%，收敛到 10-99）。resume 前读 transcript jsonl 水位，达到 窗口（`[1m]` 模型 1M / 其他 200K）× 该比例 时先自动 `/compact` 再重放原消息。详见 [RUNTIME.md "自动 compact 重试"](./RUNTIME.md#自动-compact-重试) |
+| `CC_WEB_AUTOCOMPACT_PCT` | `80` | Claude 预防性水位压缩阈值（%，收敛到 10-99）。resume 前读 transcript jsonl 最新主线水位，达到窗口（优先会话上次 `result.modelUsage` 上报的权威窗口，否则读 `~/.claude/settings.json` / 缺省 200K）× 该比例时先自动 `/compact` 再重放原消息。详见 [RUNTIME.md "自动 compact 重试"](./RUNTIME.md#自动-compact-重试) |
 | `CC_WEB_IP_WHITELIST` | — | 暴力破解豁免 IP 列表 |
 | `CC_WEB_TRUSTED_PROXIES` | — | 可信反向代理 CIDR/IP 列表（仅这些来源的 X-Forwarded-For 才被信任），默认空 = 最严格 |
 | `PUSHPLUS_TOKEN` | — | 遗留：首次运行迁移到 `config/notify.json` |
@@ -120,7 +122,7 @@
 
 ### AI 摘要
 
-可选生成完成摘要（用 Claude / Codex / 自定义 API）。配置：
+可选生成完成摘要（支持 Claude / Codex / Antigravity / 自定义 API）。配置：
 
 ```json
 {
@@ -136,7 +138,7 @@
 ```
 
 - `trigger`: `'background'`（仅后台完成触发）或 `'always'`
-- `apiSource`: `'claude'` / `'codex'` / `'custom'`
+- `apiSource`: `'claude'` / `'codex'` / `'agy'` / `'custom'`
 
 ### PUSHPLUS_TOKEN 迁移
 
