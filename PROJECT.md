@@ -56,6 +56,17 @@ node --check public/app.js   # 前端语法检查
 - `logs/` — `process.log` 进程日志（2MB 轮转）
 - `.env` — 环境变量
 
+## 子目录文档索引
+
+每个核心子目录均维护独立说明文档，修改对应目录前可按需查阅：
+
+| 目录文档 | 覆盖范围 |
+|---|---|
+| [lib/PROJECT.md](./lib/PROJECT.md) | 8 个无外部依赖后端模块（`agent-runtime` / `auth` / `client-ip` / `codex-rollouts` / `config-store` / `context-usage` / `fs-utils` / `session-store`） |
+| [public/PROJECT.md](./public/PROJECT.md) | 零构建前端资源（`index.html` / `theme-init.js` / `app.js` / `style.css` / `sw.js` / 三 Agent 头像图标）与 CSP/XSS 红线 |
+| [docs/PROJECT.md](./docs/PROJECT.md) | 4 份架构、协议、运行时、配置内部真相源文档 |
+| [scripts/PROJECT.md](./scripts/PROJECT.md) | 隔离式 E2E 回归（`regression.js`）、[scripts/mocks/PROJECT.md](./scripts/mocks/PROJECT.md) 与 [scripts/tests/PROJECT.md](./scripts/tests/PROJECT.md) |
+
 ## 详细文档索引
 
 | 文档 | 作用 |
@@ -75,11 +86,15 @@ node --check public/app.js   # 前端语法检查
 | `lib/auth.js` | ~241 | 鉴权存储工厂（scrypt 哈希 + token 指纹 + 原子撤销） | `createAuthStore` / `hashPassword` / `verifyPassword` / `issueToken` / `loadTokens` / `revokeAllTokens` |
 | `lib/client-ip.js` | ~113 | 客户端 IP 解析（防 XFF 伪造，从右往左跳过可信代理） | `createClientIpResolver` / `resolveClientIP` / `isTrustedProxy` |
 | `lib/codex-rollouts.js` | ~231 | Codex 历史 JSONL 解析 | `parseCodexRolloutLines` / `getCodexRolloutFiles` / `parseCodexRolloutFile` |
-| `lib/context-usage.js` | ~316 | 上下文水位估算与窗口解析（Claude JSONL 尾扫跳过 sidechain/错误/全 0 + `result.modelUsage` 权威窗口；Codex rollout `last_token_usage` + `model_context_window`；agy 1M 窗口；配置按 mtime 缓存） | `sumUsageTokens` / `extractClaudeModelContextWindow` / `estimateClaudeContextUsage` / `estimateCodexContextUsage` / `resolveClaudeContextWindow` / `resolveCodexContextWindow` / `resolveAntigravityContextWindow` / `shouldPreemptiveCompact` |
-| `scripts/regression.js` | ~2093 | 端到端隔离测试 | 顶部模块头含完整覆盖矩阵；`testAuthStoreTokenMigration` / `testXssHardening` / `testWsReconnectPreservesState` / `testRobustnessHardening` / `testClientIpResolution` / `testIpBanEnforcement` / `testContextUsage` / 三端多步真实水位与历史校准 / Codex /goal 兼容 + /loop 断言 / **agy 全链路**（独立配置 + 改名掩码往返 + 图片 `--add-dir` + 原生 `/compact` 与自动压缩重试 + 防归零 + 单 DONE 工具 + exit-0-stderr 兜底 + `/init`） |
-| `scripts/mock-claude.js` | ~210 | mock Claude CLI（多步工具 + 子代理 sidechain + `modelUsage` 1M + `/compact` boundary） | — |
-| `scripts/mock-codex.js` | ~154 | mock Codex CLI（多步工具 + rollout `last_token_usage` + `/compact` + `/init`） | — |
-| `scripts/mock-agy.js` | ~274 | mock Antigravity CLI（env 校验 / 工具轮 / 水位防归零 / `/compact` checkpoint / 图片 / 出错陷阱） | — |
+| `lib/config-store.js` | ~140 | 五套配置文件统一 mtime 缓存、0600 原子写、密钥脱敏与改名合并 | `createJsonConfigStore` / `maskSecret` / `mergeMaskedSecret` / `findMatchingNamedEntry` |
+| `lib/context-usage.js` | ~360 | 64KB 反向尾扫上下文水位与窗口解析（配置按 mtime 缓存） | `sumUsageTokens` / `extractClaudeModelContextWindow` / `estimateClaudeContextUsage` / `estimateCodexContextUsage` / `resolveClaudeContextWindow` / `resolveCodexContextWindow` / `resolveAntigravityContextWindow` / `shouldPreemptiveCompact` |
+| `lib/fs-utils.js` | ~80 | 统一原子写（可选 fsync / mode）、目录越界校验与 JSONL 扫描 | `atomicWriteFile` / `isPathInsideDir` / `walkJsonlFiles` |
+| `lib/session-store.js` | ~180 | 轻量会话元数据内存索引（写穿同步，避免列表/分组/导入全量扫描磁盘） | `createSessionIndex` |
+| `scripts/regression.js` | ~2260 | 端到端隔离测试（10 大模块 + mock CLI + WS 抓包） | 顶部模块头含完整覆盖矩阵 |
+| `scripts/tests/modules.test.js` | ~225 | Node 原生 `node --test` 核心模块单测（9 项） | `npm run test:unit` |
+| `scripts/mocks/mock-claude.js` | ~210 | mock Claude CLI（多步工具 + 子代理 sidechain + `modelUsage` 1M + `/compact` boundary） | — |
+| `scripts/mocks/mock-codex.js` | ~154 | mock Codex CLI（多步工具 + rollout `last_token_usage` + `/compact` + `/init`） | — |
+| `scripts/mocks/mock-agy.js` | ~274 | mock Antigravity CLI（env 校验 / 工具轮 / 水位防归零 / `/compact` checkpoint / 图片 / 出错陷阱） | — |
 
 ## 修改时的高风险区域
 

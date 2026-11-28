@@ -2461,8 +2461,7 @@
     } else if (currentAgent === 'codex') {
       avatar.innerHTML = `<img src="/codex.png" width="24" height="24" style="display:block;" alt="Codex">`;
     } else if (currentAgent === 'agy') {
-      // Antigravity 无官方 logo 资源，v1 用字母头像（区别于 Claude/Codex 图标）
-      avatar.textContent = 'A';
+      avatar.innerHTML = `<img src="/gemini.svg" width="24" height="24" style="display:block;" alt="Antigravity">`;
     } else {
       avatar.innerHTML = `<img src="/claude.png" width="24" height="24" style="display:block;" alt="Claude">`;
     }

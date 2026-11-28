@@ -118,12 +118,17 @@ cc-web/
 │   ├── auth.js             # scrypt password hashing & token digest persistence
 │   ├── client-ip.js        # Client IP resolution (anti-XFF spoofing)
 │   ├── codex-rollouts.js   # Codex rollout history parser
-│   └── context-usage.js    # Context window watermark estimation & window resolver
+│   ├── config-store.js     # Config mtime cache, 0600 atomic write & secret masking
+│   ├── context-usage.js    # Context window watermark estimation & window resolver
+│   ├── fs-utils.js         # Atomic file writes & path containment helpers
+│   └── session-store.js    # In-memory session metadata index
 ├── public/
 │   ├── index.html          # UI structure
+│   ├── theme-init.js       # CSP-compliant initial theme script
 │   ├── app.js              # Frontend logic (WebSocket, UI interactions)
 │   ├── style.css           # Styles
-│   └── sw.js               # Service Worker (mobile notifications)
+│   ├── sw.js               # Service Worker (mobile notifications)
+│   └── claude.png / codex.png / gemini.svg  # Agent avatars
 ├── config/
 │   ├── codex.json          # Codex isolated config (generated at runtime)
 │   ├── agy.json            # Antigravity API config (generated at runtime, auto-initialized)
@@ -131,7 +136,10 @@ cc-web/
 │   └── auth.json           # Auth config (generated at runtime)
 ├── sessions/               # Chat history JSON files (generated at runtime)
 ├── logs/                   # Process lifecycle logs (generated at runtime)
-├── scripts/                # Regression tooling + mock CLIs
+├── scripts/
+│   ├── regression.js       # Isolated end-to-end regression suite
+│   ├── mocks/              # Mock CLIs for regression testing
+│   └── tests/              # Unit tests for core modules (node --test)
 ├── .env.example            # Environment variable template
 ├── start.bat               # Windows startup script
 ├── .gitignore

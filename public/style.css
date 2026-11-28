@@ -1221,10 +1221,10 @@ html[data-theme='coolvibe'] .usage-display.danger {
   background: transparent;
   border: none;
 }
-/* Antigravity avatar: distinct accent badge */
+/* Antigravity avatar: transparent bg to match Gemini spark logo */
 .msg.assistant.agent-agy .msg-avatar {
-  background: var(--accent);
-  color: #fff;
+  background: transparent;
+  border: none;
 }
 
 .msg-bubble {

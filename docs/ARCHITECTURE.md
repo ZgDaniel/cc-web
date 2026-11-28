@@ -42,12 +42,16 @@ Browser (public/)
 | `lib/auth.js` | ~241 | 鉴权存储工厂：scrypt 密码哈希、token sha256 指纹、原子撤销（先空 tokens.json → 再写 hash → 签新 token） |
 | `lib/client-ip.js` | ~113 | 客户端 IP 解析：默认不信任 XFF，配置可信代理后用"从右往左跳过可信代理"标准算法 |
 | `lib/codex-rollouts.js` | ~231 | 解析 Codex rollout JSONL 历史，转换为 cc-web session/message 结构（含 tool_call） |
-| `lib/context-usage.js` | ~316 | 上下文水位估算与窗口解析：Claude JSONL 尾扫（跳过 sidechain/错误/全 0，识别 compact_boundary）+ `result.modelUsage` 权威窗口；Codex rollout 尾扫 `last_token_usage` + `model_context_window`；agy 单步快照与 1M 窗口（配置按 mtime 缓存） |
-| `public/app.js` | ~5935 | 整个前端：登录态、侧栏/会话态、消息渲染（marked + DOMPurify + decorateCodeBlocks）、斜杠命令 UX、附件上传、设置面板（含 agy 独立配置区块与通知 agy 摘要源）、主题切换、WebSocket 重连/resume |
-| `scripts/regression.js` | ~2093 | 端到端隔离测试：断言模块覆盖会话结构、WS 消息、进程 spawn、导入/删除、附件、改密失效、token 迁移、XSS、重连、健壮性、IP 解析、IP 封禁、三端真实上下文水位与历史校准、Codex /goal 与 /loop、agy 全链路（独立配置 + 改名掩码往返 + 图片 `--add-dir` + 原生 `/compact` 与自动压缩重试 + 防归零 + 单 DONE 工具 + exit-0-stderr 兜底 + `/init`） |
-| `scripts/mock-claude.js` | ~210 | mock Claude CLI 二进制（测试用：多步工具 + 子代理 sidechain + `modelUsage` 1M + `/compact` boundary） |
-| `scripts/mock-codex.js` | ~154 | mock Codex CLI 二进制（测试用：多步工具 + rollout `last_token_usage` + `/compact` + `/init`） |
-| `scripts/mock-agy.js` | ~274 | mock Antigravity CLI 二进制（测试用：env 校验 / 工具轮 / 水位防归零 / `/compact` checkpoint / 图片 / 出错陷阱） |
+| `lib/config-store.js` | ~140 | 统一配置存储：mtime 缓存、0600 原子写、密钥脱敏与改名往返合并 |
+| `lib/context-usage.js` | ~360 | 64KB 反向尾扫上下文水位估算与窗口解析：Claude JSONL 尾扫 + `result.modelUsage` 权威窗口；Codex rollout 尾扫 `last_token_usage` + `model_context_window`；agy 单步快照与 1M 窗口 |
+| `lib/fs-utils.js` | ~80 | 共享文件系统工具：`atomicWriteFile`（tmp + 可选 fsync + rename）、`isPathInsideDir`、`walkJsonlFiles` |
+| `lib/session-store.js` | ~180 | 轻量会话元数据内存索引（写穿同步，避免列表/分组/导入全量扫描磁盘） |
+| `public/app.js` | ~6130 | 整个前端：登录态、`wsBus` 事件总线、侧栏/会话态与 `attach_view`、增量分块 Markdown 渲染（marked + DOMPurify + decorateCodeBlocks）、斜杠命令 UX、附件上传、三 Agent 设置面板、主题切换、WebSocket 重连/resume |
+| `scripts/regression.js` | ~2260 | 端到端隔离测试（10 大模块，覆盖鉴权/三端 Agent/水位/多端广播/XSS/IP 封禁/分组/健壮性） |
+| `scripts/tests/modules.test.js` | ~225 | Node 原生 `node --test` 核心模块单元测试 |
+| `scripts/mocks/mock-claude.js` | ~210 | mock Claude CLI 二进制（测试用：多步工具 + 子代理 sidechain + `modelUsage` 1M + `/compact` boundary） |
+| `scripts/mocks/mock-codex.js` | ~154 | mock Codex CLI 二进制（测试用：多步工具 + rollout `last_token_usage` + `/compact` + `/init`） |
+| `scripts/mocks/mock-agy.js` | ~274 | mock Antigravity CLI 二进制（测试用：env 校验 / 工具轮 / 水位防归零 / `/compact` checkpoint / 图片 / 出错陷阱） |
 
 ## 安全防御层
 

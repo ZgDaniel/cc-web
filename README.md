@@ -121,12 +121,17 @@ cc-web/
 │   ├── auth.js             # scrypt 密码哈希与 token 指纹持久化
 │   ├── client-ip.js        # 客户端 IP 解析（防 XFF 伪造）
 │   ├── codex-rollouts.js   # Codex rollout 历史解析
-│   └── context-usage.js    # 三端上下文窗口水位估算与窗口解析
+│   ├── config-store.js     # 配置文件缓存、0600 原子写与脱敏合并
+│   ├── context-usage.js    # 三端上下文窗口水位估算与窗口解析
+│   ├── fs-utils.js         # 原子写与路径安全工具
+│   └── session-store.js    # 会话元数据内存索引
 ├── public/
 │   ├── index.html          # 页面结构
+│   ├── theme-init.js       # 首屏主题同步初始化（CSP 合规外置）
 │   ├── app.js              # 前端逻辑（WebSocket 通信、UI 交互）
-│   ├── style.css           # 样式（和风暖色调主题）
-│   └── sw.js               # Service Worker（移动端推送通知）
+│   ├── style.css           # 样式（三套浅色主题）
+│   ├── sw.js               # Service Worker（移动端推送通知）
+│   └── claude.png / codex.png / gemini.svg  # 三端助手头像
 ├── config/
 │   ├── codex.json          # Codex 独立配置（运行时生成）
 │   ├── agy.json            # Antigravity 专属 API 配置（运行时生成，首次自动初始化）
@@ -135,10 +140,9 @@ cc-web/
 ├── sessions/               # 对话历史 JSON 文件（运行时生成）
 ├── logs/                   # 进程生命周期日志（运行时生成）
 ├── scripts/
-│   ├── regression.js       # 隔离式回归脚本
-│   ├── mock-claude.js      # 回归用 mock Claude CLI
-│   ├── mock-codex.js       # 回归用 mock Codex CLI
-│   └── mock-agy.js         # 回归用 mock Antigravity CLI
+│   ├── regression.js       # 隔离式端到端回归脚本
+│   ├── mocks/              # 回归用 mock CLI（Claude / Codex / Antigravity）
+│   └── tests/              # 核心模块单元测试（node --test）
 ├── .env.example            # 环境变量模板
 ├── start.bat               # Windows 一键启动脚本
 ├── .gitignore

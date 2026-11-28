@@ -8,7 +8,7 @@
  * 隔离机制：
  *   - 抢空闲端口 + mkdtemp 建临时根
  *   - 通过 CC_WEB_CONFIG_DIR/SESSIONS_DIR/LOGS_DIR/HOME 环境变量指向临时目录
- *   - CLAUDE_PATH/CODEX_PATH/AGY_PATH 指向 mock-claude.js / mock-codex.js / mock-agy.js
+ *   - CLAUDE_PATH/CODEX_PATH/AGY_PATH 指向 scripts/mocks/mock-{claude,codex,agy}.js
  *
  * 断言：nextMessage 轮询 messages 数组（50ms 间隔，15s 超时），
  *      process.log 直接 grep process_spawn 行校验 spawn 参数。
@@ -58,9 +58,9 @@ const WebSocket = require('ws');
 
 const REPO_DIR = path.resolve(__dirname, '..');
 const SERVER_PATH = path.join(REPO_DIR, 'server.js');
-const MOCK_CLAUDE = path.join(REPO_DIR, 'scripts', 'mock-claude.js');
-const MOCK_CODEX = path.join(REPO_DIR, 'scripts', 'mock-codex.js');
-const MOCK_AGY = path.join(REPO_DIR, 'scripts', 'mock-agy.js');
+const MOCK_CLAUDE = path.join(REPO_DIR, 'scripts', 'mocks', 'mock-claude.js');
+const MOCK_CODEX = path.join(REPO_DIR, 'scripts', 'mocks', 'mock-codex.js');
+const MOCK_AGY = path.join(REPO_DIR, 'scripts', 'mocks', 'mock-agy.js');
 
 function mkdirp(dir) {
   fs.mkdirSync(dir, { recursive: true });
