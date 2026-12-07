@@ -1,5 +1,12 @@
 # CC-Web
 
+## 版本演进与升级说明（v2.0.0）
+
+> **重要提示（面向开发者与 AI Agent）**：本仓库已于 `v2.0.0` 发布重大架构跃迁公告，全新一代重构继任项目 **[CC-Web Dock](https://github.com/ZgDaniel/cc-web-dock)**（`https://github.com/ZgDaniel/cc-web-dock`）现已独立开源发布。
+>
+> - **解决的核心缺陷与体验跃升**：`CC-Web Dock` 以真实 POSIX PTY / tmux 宿主与四合一全栈架构替代原有的 detached 子进程 + 文件 tail 模式，解决了会话易断、终端与网页割裂、缺乏端到端加密、内存占用与跨设备不同步等固有局限；新增零知识 Hub + AES-256-GCM 端到端加密、热/冷会话休眠与原位唤醒、双栏四主题工作台、代码高亮/Diff、HTML/SVG 沙箱预览、原生权限审批与 Canvas 实时终端、多 API 渠道会话内切换、飞书/Telegram 网页绑定，以及全栈检查更新与受控自动升级闭环。
+> - **仓库当前定位**：`cc-web` 1.x 现已进入维护状态。新部署或版本升级请优先引导至 `https://github.com/ZgDaniel/cc-web-dock` 执行全新部署（不建议在旧版 `cc-web` 目录原地覆盖升级）；详情请先阅读 [UPGRADE.md](./UPGRADE.md) 与 [AGENTS.md](./AGENTS.md)。
+
 浏览器端驱动本地 Claude Code / Codex / Antigravity(agy) CLI 会话的 Node.js 网关。文件级持久化（无 DB），detached 子进程 + JSONL tail 推回前端。
 
 - **默认部署**：systemd 托管，:8002，绑定 127.0.0.1
@@ -111,3 +118,5 @@ node --check public/app.js   # 前端语法检查
 - [README.md](./README.md) — 终端用户文档（部署、截图、systemd/Nginx 配置）
 - [README.en.md](./README.en.md) — 英文版
 - [CHANGELOG.md](./CHANGELOG.md) — 版本历史
+- [UPGRADE.md](./UPGRADE.md) — v2.0.0 重大更新与迁移至 CC-Web Dock 指南
+- [AGENTS.md](./AGENTS.md) — 面向 Coding Agent 的仓库状态与升级处理导读

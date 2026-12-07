@@ -5,6 +5,5 @@ attachments/
 .env
 config/
 CLAUDE.md
-AGENTS.md
 .claude/
 .secrets/

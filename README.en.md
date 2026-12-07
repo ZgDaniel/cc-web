@@ -5,6 +5,21 @@ A lightweight browser interface for Claude Code, Codex, and Antigravity (agy), d
 ![Node.js](https://img.shields.io/badge/Node.js-22+-339933?logo=node.js&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
+[中文 README](./README.md) | [v2.0.0 Upgrade Guide](./UPGRADE.md) | [Changelog](./CHANGELOG.md)
+
+> [!IMPORTANT]
+> **v2.0.0 Major Upgrade Notice: Meet the Next-Generation Successor — [CC-Web Dock](https://github.com/ZgDaniel/cc-web-dock)!**
+>
+> The `v2.0.0` major evolution has been released as an independent, ground-up rewritten repository: **[CC-Web Dock](https://github.com/ZgDaniel/cc-web-dock)** (`https://github.com/ZgDaniel/cc-web-dock`). It resolves the inherent architectural limitations of `cc-web` 1.x and delivers a substantially upgraded experience:
+>
+> - **Resilient Sessions & True Dual-End Parallelism**: Real POSIX PTY / tmux hosting in a unified 4-in-1 full-stack architecture lets desktop terminals and mobile/desktop browsers run in parallel, keeping active conversations alive across service restarts.
+> - **End-to-End Encrypted Transport**: Zero-knowledge Hub relay with AES-256-GCM E2EE pairing — encryption keys never pass through the relay server.
+> - **Hot/Cold Hibernation & Cross-Device Sync**: One-click session hibernation to reclaim memory, instant in-place wake-up with lossless history replay, real-time cross-device groups & directories sync, and concurrency memory guardrails.
+> - **Upgraded Workbench & Live Terminal**: Dual-pane workbench with 4 themes, context window watermark capsule, syntax highlighting & line-level diff, sandboxed HTML/SVG live preview, Subagent cards, native permission approval cards, and a Canvas live terminal with a 3-mode virtual keyboard.
+> - **Multi-Channel Collaboration & Automated Updates**: Multi-provider API channel management with in-session switching, web UI setup for Feishu / Telegram & PWA push notifications, plus a full-stack update check and controlled auto-upgrade loop (with smoke pre-checks, automatic rollback, and atomic server update scripts).
+>
+> **Both new deployments and existing `cc-web` users are strongly recommended to deploy or migrate via [ZgDaniel/cc-web-dock](https://github.com/ZgDaniel/cc-web-dock).** Because `v2.0.0` is an architectural rewrite, do not overwrite an existing `cc-web` 1.x directory in place (see [UPGRADE.md](./UPGRADE.md)). This `cc-web` 1.x repository remains available in maintenance mode for users who specifically prefer the lightweight single-process legacy edition.
+
 ## Screenshots
 
 <p align="center">

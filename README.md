@@ -5,11 +5,31 @@ Claude Code / Codex / Antigravity(agy) 轻量级 Web 远程工具 — 在浏览�
 ![Node.js](https://img.shields.io/badge/Node.js-22+-339933?logo=node.js&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
-[English README](./README.en.md) | [更新日志](./CHANGELOG.md)
+[English README](./README.en.md) | [v2.0.0 升级指南](./UPGRADE.md) | [更新日志](./CHANGELOG.md)
+
+> [!IMPORTANT]
+> **v2.0.0 重大升级公告：全新一代继任项目 [CC-Web Dock](https://github.com/ZgDaniel/cc-web-dock) 已正式发布！**
+>
+> `v2.0.0` 重大更新已作为全新一代项目 **[CC-Web Dock](https://github.com/ZgDaniel/cc-web-dock)**（`https://github.com/ZgDaniel/cc-web-dock`）独立发布，彻底解决了原 `cc-web` 1.x 的架构固有缺陷，使用体验大幅提升：
+>
+> - **会话保活与双端实时并行**：基于真实 POSIX PTY / tmux 宿主与四合一全栈架构，电脑终端与手机/桌面浏览器双端实时并行，服务重启活跃对话不断线；
+> - **端到端加密安全传输**：零知识 Hub 中继 + AES-256-GCM 端到端加密配对，密钥不经过服务端；
+> - **热/冷会话与跨设备同步**：一键休眠释放内存、发消息原位唤醒无损回填历史、跨设备分组与目录实时同步、并发内存护栏；
+> - **全面升级的交互与终端体验**：双栏工作台 + 4 套主题、上下文窗口水位胶囊、代码高亮与行级 Diff、HTML/SVG 沙箱实时预览、Subagent 卡片、原生级权限审批卡片与 Canvas 实时终端 + 三模虚拟键盘；
+> - **多通道协同与全栈自动升级**：多 API 渠道管理与会话内原地切换、飞书 / Telegram 网页可视化配置与绑定、PWA 后台推送，以及全栈检查更新与受控自动升级闭环（含冒烟预检、失败自动回滚与原子更新脚本）。
+>
+> **强烈推荐新部署用户与老用户升级直接前往 [ZgDaniel/cc-web-dock](https://github.com/ZgDaniel/cc-web-dock) 全新部署或迁移**（由于底层架构重写，不建议直接在旧版 `cc-web` 目录原地覆盖升级，详见 [UPGRADE.md](./UPGRADE.md)）。原 `cc-web` 1.x 将保持当前轻量独立版本进入维护状态。
 
 Vibe产物，readme比较絮叨，建议直接丢给CC，拷打一番就好。
 
 ## 一键部署：claude
+
+**推荐使用新一代 [CC-Web Dock](https://github.com/ZgDaniel/cc-web-dock)（v2.0.0 重构继任版，体验全面升级）：**
+```
+https://github.com/ZgDaniel/cc-web-dock 给我装！
+```
+
+> 如明确需要保留旧版 `cc-web` 1.x 单机轻量版，仍可参考下方历史入口：
 ```
 https://github.com/ZgDaniel/cc-web 给我装！
 ```
